@@ -57,7 +57,7 @@ describe('CompilationEmptyState', () => {
     );
   });
 
-  it.each([ViewMode.Skills, ViewMode.Graph, ViewMode.MindMap])(
+  it.each([ViewMode.Skills, ViewMode.Graph, ViewMode.MindMap] as const)(
     'keeps Wiki-specific requirements out of %s setup',
     async (type) => {
       await renderWithLocale(<CompilationEmptyState type={type} />);

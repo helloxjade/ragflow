@@ -33,11 +33,7 @@ import (
 
 // memoryMessageSearcher is the MemoryService surface the adapter searches.
 type memoryMessageSearcher interface {
-	SearchMessage(
-		ctx context.Context,
-		userID string,
-		filterDict, params map[string]any,
-	) ([]map[string]any, common.ErrorCode, error)
+	SearchMessages(ctx context.Context, req service.MemorySearchRequest) ([]map[string]any, common.ErrorCode, error)
 }
 
 // queryTranslator translates the query into the tool's cross_languages.
@@ -49,7 +45,7 @@ type queryTranslator interface {
 	) (string, error)
 }
 
-// MemoryAdapter exposes MemoryService.SearchMessage through the agent tool's
+// MemoryAdapter exposes MemoryService.SearchMessages through the agent tool's
 // retrieval interface.
 type MemoryAdapter struct {
 	svc        memoryMessageSearcher
@@ -80,14 +76,23 @@ func (a *MemoryAdapter) Search(
 	if len(memoryIDs) == 0 {
 		return nil, fmt.Errorf("memory retrieval: memory_ids is required")
 	}
-	actorID := strings.TrimSpace(req.TenantID)
-	if state, stateErr := runtime.GetStateFromContext(ctx); stateErr == nil && state != nil {
-		if userID, _ := state.Sys["user_id"].(string); strings.TrimSpace(userID) != "" {
+	actorID := strings.TrimSpace(permission.UserIDFromContext(ctx))
+	tenantID := strings.TrimSpace(permission.TenantIDFromContext(ctx))
+	if actorID == "" {
+		if state, stateErr := runtime.GetStateFromContext(ctx); stateErr == nil && state != nil {
+			userID, _ := state.GetSysString("user_id")
 			actorID = strings.TrimSpace(userID)
+			if tenantID == "" {
+				stateTenantID, _ := state.GetSysString("tenant_id")
+				tenantID = strings.TrimSpace(stateTenantID)
+			}
 		}
 	}
 	if actorID == "" {
-		return nil, fmt.Errorf("memory retrieval: user id is required")
+		return nil, permission.ErrUnauthenticated
+	}
+	if permission.UserIDFromContext(ctx) == "" {
+		ctx = permission.WithIdentity(ctx, actorID, tenantID)
 	}
 	if err := agenttool.CheckCanvasDependencies(ctx, db, permission.ResourceKindMemory, memoryIDs); err != nil {
 		return nil, err
@@ -108,21 +113,15 @@ func (a *MemoryAdapter) Search(
 	if req.KeywordsSimilarityWeight != nil {
 		keywordWeight = *req.KeywordsSimilarityWeight
 	}
-	filter := map[string]any{"memory_id": memoryIDs}
-	if user := strings.TrimSpace(req.UserID); user != "" {
-		filter["user_id"] = user
+	searchReq := service.MemorySearchRequest{
+		MemoryIDs:                memoryIDs,
+		Query:                    query,
+		Limit:                    req.TopN,
+		UserID:                   strings.TrimSpace(req.UserID),
+		KeywordsSimilarityWeight: &keywordWeight,
+		SimilarityThreshold:      req.SimilarityThreshold,
 	}
-	messages, _, err := a.svc.SearchMessage(
-		ctx,
-		actorID,
-		filter,
-		map[string]any{
-			"query":                      query,
-			"similarity_threshold":       req.SimilarityThreshold,
-			"keywords_similarity_weight": keywordWeight,
-			"top_n":                      req.TopN,
-		},
-	)
+	messages, _, err := a.svc.SearchMessages(ctx, searchReq)
 	if err != nil {
 		return nil, err
 	}
@@ -140,18 +139,5 @@ func (a *MemoryAdapter) Search(
 }
 
 func compactStrings(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		result = append(result, value)
-	}
-	return result
+	return common.DeduplicateTrimmed(values)
 }

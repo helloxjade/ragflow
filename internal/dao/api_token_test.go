@@ -25,12 +25,14 @@ import (
 	"gorm.io/gorm"
 
 	"ragflow/internal/entity"
+	"ragflow/internal/testutil"
 )
 
 func setupAPI4ConversationTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger:         testutil.NewDBLogger(),
 		TranslateError: true,
 	})
 	if err != nil {
@@ -48,11 +50,10 @@ func createAPI4ConversationForDAOTest(t *testing.T, id, agentID string) {
 	t.Helper()
 	ctx := t.Context()
 	if err := NewAPI4ConversationDAO().Create(ctx, DB, &entity.API4Conversation{
-		ID:        id,
-		DialogID:  agentID,
-		UserID:    "user-1",
-		Message:   json.RawMessage(`[]`),
-		Reference: json.RawMessage(`[]`),
+		ID:       id,
+		DialogID: agentID,
+		UserID:   "user-1",
+		Message:  json.RawMessage(`[]`),
 	}); err != nil {
 		t.Fatalf("failed to create api conversation %s: %v", id, err)
 	}
@@ -65,7 +66,7 @@ func TestAPI4ConversationDAOGetBySessionID(t *testing.T) {
 	createAPI4ConversationForDAOTest(t, "session-1", "agent-1")
 
 	ctx := t.Context()
-	session, err := NewAPI4ConversationDAO().GetBySessionID(ctx, DB, "session-1", "agent-1")
+	session, err := NewAPI4ConversationDAO().GetMetadataBySessionID(ctx, DB, "session-1", "agent-1")
 	if err != nil {
 		t.Fatalf("GetBySessionID failed: %v", err)
 	}
@@ -87,7 +88,7 @@ func TestAPI4ConversationDAOGetBySessionIDWrongAgent(t *testing.T) {
 	createAPI4ConversationForDAOTest(t, "session-1", "agent-1")
 
 	ctx := t.Context()
-	session, err := NewAPI4ConversationDAO().GetBySessionID(ctx, DB, "session-1", "agent-2")
+	session, err := NewAPI4ConversationDAO().GetMetadataBySessionID(ctx, DB, "session-1", "agent-2")
 	if err != nil {
 		t.Fatalf("GetBySessionID failed: %v", err)
 	}
@@ -103,7 +104,7 @@ func TestAPI4ConversationDAOGetBySessionIDNoRows(t *testing.T) {
 	createAPI4ConversationForDAOTest(t, "session-1", "agent-1")
 
 	ctx := t.Context()
-	session, err := NewAPI4ConversationDAO().GetBySessionID(ctx, DB, "missing-session", "agent-1")
+	session, err := NewAPI4ConversationDAO().GetMetadataBySessionID(ctx, DB, "missing-session", "agent-1")
 	if err != nil {
 		t.Fatalf("GetBySessionID failed: %v", err)
 	}

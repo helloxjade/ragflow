@@ -18,12 +18,24 @@ import { IconFontFill } from '@/components/icon-font';
 import SvgIcon from '@/components/svg-icon';
 import queritLogo from '@/assets/querit.png';
 import search1apiLogo from '@/assets/search1api.png';
+import scrapedoLogo from '@/assets/scrapedo.png';
+import searchapiLogo from '@/assets/searchapi.png';
+import serpwizLogo from '@/assets/svg/serpwiz.svg';
+import exaLogo from '@/assets/exa.png';
+import automatioLogo from '@/assets/svg/automatio.svg';
+import gainflowLogo from '@/assets/svg/gainflow.svg';
+import battleTrainingLogo from '@/assets/svg/battle-training.svg';
+import octenLogo from '@/assets/svg/octen.svg';
+import specstreamLogo from '@/assets/svg/specstream.svg';
+import onecliLogo from '@/assets/svg/onecli.svg';
+import tinyfishLogo from '@/assets/svg/tinyfish.svg';
+import anySearchLogo from '@/assets/anysearch.webp';
+import { EnterpriseOperatorIconMap } from '@/ee/components/operator-icon';
 import { cn } from '@/lib/utils';
 import {
   Columns3Cog,
   FileCode,
   FileText,
-  Globe,
   HousePlus,
   Infinity as InfinityIcon,
   LogOut,
@@ -47,6 +59,7 @@ export const OperatorIconMap = {
   [Operator.Begin]: 'house-plus',
   [Operator.Categorize]: 'a-QuestionClassification',
   [Operator.Message]: 'reply',
+  [Operator.MemoryMessage]: 'reply',
   [Operator.Iteration]: 'loop',
   [Operator.Switch]: 'condition',
   [Operator.Code]: 'code-set',
@@ -74,6 +87,7 @@ export const SVGIconMap = {
   [Operator.SearXNG]: 'searxng',
   [Operator.KeenableSearch]: 'keenable',
   [Operator.YouComSearch]: 'youcom',
+  [Operator.PerplexitySearch]: 'perplexity',
   [Operator.SofyaSearch]: 'sofya',
   [Operator.TavilyExtract]: 'tavily',
   [Operator.TavilySearch]: 'tavily',
@@ -81,6 +95,22 @@ export const SVGIconMap = {
   [Operator.QueritSearch]: 'querit',
   [Operator.Search1APISearch]: 'search1api',
   [Operator.Search1APICrawl]: 'search1api',
+  [Operator.SearchApiSearch]: 'searchapi',
+  [Operator.SerpWizSearch]: 'serpwiz',
+  [Operator.TinyFishSearch]: 'tinyfish',
+  [Operator.OctenSearch]: 'octen',
+  [Operator.ExaSearch]: 'exa',
+  [Operator.AutomatioSearch]: 'automatio',
+  [Operator.GainflowSearch]: 'gainflow',
+  [Operator.BattleTraining]: 'battle-training',
+  [Operator.SpecStreamSearch]: 'specstream',
+  [Operator.SpecStreamExtract]: 'specstream',
+  [Operator.ScrapeDoExtract]: 'scrapedo',
+  [Operator.AnySearchSearch]: 'anysearch',
+  [Operator.AnySearchDiscover]: 'anysearch',
+  [Operator.OneCLIRequest]: 'onecli',
+  [Operator.AnySearchExtract]: 'anysearch',
+  [Operator.Datacircle]: 'datacircle',
   [Operator.Wikipedia]: 'wikipedia',
   [Operator.YahooFinance]: 'yahoo-finance',
   [Operator.WenCai]: 'wencai',
@@ -91,7 +121,6 @@ export const LucideIconMap = {
   [Operator.Loop]: InfinityIcon,
   [Operator.ExitLoop]: LogOut,
   [Operator.DocGenerator]: FileText,
-  [Operator.Browser]: Globe,
   [Operator.Compiler]: Columns3Cog,
   [Operator.File]: LucideFile,
   [Operator.Parser]: LucideFilePlay,
@@ -101,6 +130,53 @@ export const LucideIconMap = {
   [Operator.TitleChunker]: LucideHeading,
   [Operator.Extractor]: LucideFileStack,
 };
+
+export const LogoIconMap: Partial<Record<Operator, string>> = {
+  [Operator.QueritContents]: queritLogo,
+  [Operator.QueritSearch]: queritLogo,
+  [Operator.Search1APISearch]: search1apiLogo,
+  [Operator.Search1APICrawl]: search1apiLogo,
+  [Operator.SearchApiSearch]: searchapiLogo,
+  [Operator.SerpWizSearch]: serpwizLogo,
+  [Operator.ExaSearch]: exaLogo,
+  [Operator.AutomatioSearch]: automatioLogo,
+  [Operator.BattleTraining]: battleTrainingLogo,
+  [Operator.GainflowSearch]: gainflowLogo,
+  [Operator.OctenSearch]: octenLogo,
+  [Operator.TinyFishSearch]: tinyfishLogo,
+  [Operator.SpecStreamSearch]: specstreamLogo,
+  [Operator.SpecStreamExtract]: specstreamLogo,
+  [Operator.ScrapeDoExtract]: scrapedoLogo,
+  [Operator.AnySearchSearch]: anySearchLogo,
+  [Operator.AnySearchDiscover]: anySearchLogo,
+  [Operator.AnySearchExtract]: anySearchLogo,
+  [Operator.OneCLIRequest]: onecliLogo,
+};
+
+// Logos too dark for the dark theme get a light tile there.
+const LogoClassMap: Partial<Record<Operator, string>> = {
+  [Operator.ScrapeDoExtract]: 'dark:rounded-sm dark:bg-text-primary',
+};
+
+function ScoredSwitchMark({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={cn('size-5', className)}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="10" fill="currentColor" />
+      <path
+        d="M7 12.2 10.3 15.6 17 8.4"
+        fill="none"
+        stroke="var(--bg-base, #fff)"
+        strokeWidth="2.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 const Empty = () => {
   return <div className="hidden"></div>;
@@ -128,26 +204,23 @@ class SvgErrorBoundary extends Component<{
 const OperatorIcon = ({ name, className }: IProps) => {
   const Icon = OperatorIconMap[name as keyof typeof OperatorIconMap];
   const svgIcon = SVGIconMap[name as keyof typeof SVGIconMap];
-  const LucideIcon = LucideIconMap[name as keyof typeof LucideIconMap];
+  const LucideIcon =
+    LucideIconMap[name as keyof typeof LucideIconMap] ??
+    EnterpriseOperatorIconMap[name];
 
-  if (name === Operator.QueritContents || name === Operator.QueritSearch) {
+  const logo = LogoIconMap[name];
+  if (logo) {
     return (
       <img
-        src={queritLogo}
+        src={logo}
         alt=""
-        className={cn('size-5 object-contain', className)}
+        className={cn('size-5 object-contain', LogoClassMap[name], className)}
       />
     );
   }
 
-  if (name === Operator.Search1APISearch || name === Operator.Search1APICrawl) {
-    return (
-      <img
-        src={search1apiLogo}
-        alt=""
-        className={cn('size-5 object-contain', className)}
-      />
-    );
+  if (name === Operator.ScoredSwitch) {
+    return <ScoredSwitchMark className={className} />;
   }
 
   if (name === Operator.Begin) {

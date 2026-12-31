@@ -17,7 +17,11 @@
 package models
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -75,6 +79,46 @@ func TestBaseModelEndpointURLUsesConfiguredBase(t *testing.T) {
 	}
 }
 
+// fetchModelList returns the entries of "data". A missing URL suffix, a refused
+// key and an answer without a list are errors.
+func TestFetchModelList(t *testing.T) {
+	cases := []struct {
+		name    string
+		suffix  string
+		status  int
+		answer  string
+		want    []string
+		wantErr string
+	}{
+		{"list", " /models/ ", http.StatusOK, `{"data":[{"id":"a"},{"id":"b"}]}`, []string{"a", "b"}, ""},
+		{"empty list", "models", http.StatusOK, `{"data":[]}`, nil, ""},
+		{"no suffix", " / ", http.StatusOK, `{"data":[]}`, nil, "test: models URL suffix is not configured"},
+		{"refused key", "models", http.StatusUnauthorized, `{"data":[]}`, nil, "status 401"},
+		{"no list", "models", http.StatusOK, `{"success":true}`, nil, "invalid models list format"},
+		{"no JSON", "models", http.StatusOK, `<html></html>`, nil, "failed to parse response"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newStaticServer(t, "GET /models", tc.status, tc.answer)
+			base := &BaseModel{BaseURL: map[string]string{"default": server.URL}, URLSuffix: URLSuffix{Models: tc.suffix}, httpClient: server.Client()}
+			items, err := fetchModelList[ModelListItem](t.Context(), base, "test", &APIConfig{ApiKey: &testAPIKey})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			var got []string
+			for _, item := range items {
+				got = append(got, item.ID)
+			}
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Errorf("models=%v err=%v, want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
 // ParseListModel feeds the provider-model list endpoint whose merge treats
 // remote entries as authoritative: every returned entry must carry non-empty
 // model types. Catalog hits are normalized; catalog misses fall back to
@@ -89,8 +133,8 @@ func TestParseListModelAssignsModelTypes(t *testing.T) {
 	}
 
 	got := ParseListModel(ModelList{Models: []ModelListItem{
-		{ID: "qwen3-vl-plus"},             // catalog hit: chat+vision+ocr -> chat+vision
-		{ID: "qwen-vl-plus"},              // catalog hit: chat+vision
+		{ID: "qwen3-vl-plus"},             // catalog hit: chat+vlm+ocr -> chat+vlm
+		{ID: "qwen-vl-plus"},              // catalog hit: chat+vlm
 		{ID: "qwen3-vl-flash-2099-01-01"}, // miss: future dated variant -> inferred
 		{ID: "gpt-4o-2099-01-01"},         // miss -> inferred
 		{ID: "text-embedding-v4"},         // miss -> inferred
@@ -101,14 +145,14 @@ func TestParseListModelAssignsModelTypes(t *testing.T) {
 	}})
 
 	want := map[string][]string{
-		"qwen3-vl-plus":             {"chat", "vision"},
-		"qwen-vl-plus":              {"chat", "vision"},
-		"qwen3-vl-flash-2099-01-01": {"chat", "vision"},
-		"gpt-4o-2099-01-01":         {"chat", "vision"},
+		"qwen3-vl-plus":             {"chat", "vlm"},
+		"qwen-vl-plus":              {"chat", "vlm"},
+		"qwen3-vl-flash-2099-01-01": {"chat", "vlm"},
+		"gpt-4o-2099-01-01":         {"chat", "vlm"},
 		"text-embedding-v4":         {"embedding"},
 		"qwen3-reranker-2099":       {"rerank"},
 		"some-unknown-model":        {"chat"},
-		"qwen-vl-max-2099-01-01":    {"chat", "vision"},
+		"qwen-vl-max-2099-01-01":    {"chat", "vlm"},
 	}
 
 	if len(got) != len(want) {
@@ -153,5 +197,83 @@ func TestParseListModelPrefersRemoteContextLength(t *testing.T) {
 	}
 	if got[0].ContextLength == nil || *got[0].ContextLength != remoteContextLength {
 		t.Fatalf("ContextLength = %v, want remote %d", got[0].ContextLength, remoteContextLength)
+	}
+}
+
+// The knowledge compiler asks for JSON mode on every GenJSON call, but the
+// provider body only carried it once ChatConfig.JSONMode reached this builder;
+// without the field the endpoints replied with prose and the compile failed
+// with "LLM response is not parseable JSON" (#22402).
+func TestBuildRequestBodyJSONMode(t *testing.T) {
+	on := true
+	off := false
+	body := buildRequestBody(&ChatConfig{JSONMode: &on}, "m", []Message{{Role: "user", Content: "x"}}, false)
+	format, ok := body["response_format"].(map[string]any)
+	if !ok || format["type"] != "json_object" {
+		t.Fatalf("response_format = %v, want json_object", body["response_format"])
+	}
+
+	for name, cfg := range map[string]*ChatConfig{"unset": {}, "explicitly off": {JSONMode: &off}} {
+		body := buildRequestBody(cfg, "m", []Message{{Role: "user", Content: "x"}}, false)
+		if _, present := body["response_format"]; present {
+			t.Errorf("%s: response_format must stay absent, got %v", name, body["response_format"])
+		}
+	}
+}
+
+func TestBuildRequestBodyRepetitionPenalty(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, penalty := range []float64{1, 1.2} {
+			body := buildRequestBody(&ChatConfig{RepetitionPenalty: &penalty}, "m", nil, stream)
+			if got := body["repetition_penalty"]; got != penalty {
+				t.Errorf("stream=%t: repetition_penalty = %v, want %v", stream, got, penalty)
+			}
+			if _, present := body["frequency_penalty"]; present {
+				t.Errorf("stream=%t: unexpected frequency_penalty in %v", stream, body)
+			}
+		}
+		body := buildRequestBody(&ChatConfig{}, "m", nil, stream)
+		if got, present := body["repetition_penalty"]; present {
+			t.Errorf("stream=%t: repetition_penalty = %v, want omitted", stream, got)
+		}
+	}
+}
+
+// IsRequestRejected gates failover: a refused payload (HTTP 4xx other than
+// the transient 408/429 and the member-health 401/402/403) fails identically
+// on any group member, so it must not deactivate one. 401/402/403 describe
+// the member itself (credentials, quota, access), so they stay flip-eligible.
+// 5xx and unclassified errors keep the conservative flip behavior.
+//
+// wantRejected is the expected IsRequestRejected result. Failover callers
+// derive their retry decision as !IsRequestRejected, so wantRejected=false
+// means the error flips to the next group member; wantRejected=true means
+// the retry is blocked.
+func TestIsRequestRejected(t *testing.T) {
+	cases := []struct {
+		name         string
+		err          error
+		wantRejected bool
+	}{
+		{"nil", nil, false},
+		{"plain error", errors.New("connection refused"), false},
+		{"400 bad request", &APIStatusError{Status: http.StatusBadRequest}, true},
+		{"401 unauthorized", &APIStatusError{Status: http.StatusUnauthorized}, false},        // member-health: flip to next member
+		{"402 payment required", &APIStatusError{Status: http.StatusPaymentRequired}, false}, // member-health: flip to next member
+		{"403 forbidden", &APIStatusError{Status: http.StatusForbidden}, false},              // member-health: flip to next member
+		{"413 payload too large", &APIStatusError{Status: http.StatusRequestEntityTooLarge}, true},
+		{"422 unprocessable", &APIStatusError{Status: http.StatusUnprocessableEntity}, true},
+		{"408 request timeout", &APIStatusError{Status: http.StatusRequestTimeout}, false},
+		{"429 rate limited", &APIStatusError{Status: http.StatusTooManyRequests}, false},
+		{"500 server error", &APIStatusError{Status: http.StatusInternalServerError}, false},
+		{"503 unavailable", &APIStatusError{Status: http.StatusServiceUnavailable}, false},
+		{"wrapped 400", fmt.Errorf("rerank failed: %w", &APIStatusError{Status: 400}), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsRequestRejected(tc.err); got != tc.wantRejected {
+				t.Fatalf("IsRequestRejected(%v) = %v, want %v", tc.err, got, tc.wantRejected)
+			}
+		})
 	}
 }

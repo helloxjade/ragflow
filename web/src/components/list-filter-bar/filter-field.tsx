@@ -69,6 +69,19 @@ const handleCheckChange = ({
   }
 };
 
+// True when any leaf option inside `node` is part of the current selection.
+// Used to auto-expand a group so an already-applied filter stays visible when
+// the popover is reopened, instead of being hidden behind a collapsed header.
+const subtreeHasSelected = (
+  node: FilterType,
+  selectedIds: Set<string>,
+): boolean => {
+  if (node.list && node.list.length > 0) {
+    return node.list.some((child) => subtreeHasSelected(child, selectedIds));
+  }
+  return selectedIds.has(node.id.toString());
+};
+
 const FilterItem = memo(
   ({
     item,
@@ -84,13 +97,13 @@ const FilterItem = memo(
   }) => {
     return (
       <div
-        className={`flex items-center justify-between text-text-primary text-xs ${level > 0 ? 'ml-1' : ''}`}
+        className={`flex w-full items-center justify-between text-text-primary text-xs ${level > 0 ? 'ml-1' : ''}`}
       >
         <FormItem className="flex flex-row space-x-3 space-y-0 items-center min-w-0 flex-1">
           <FormControl>
             <div className="flex items-center space-x-2 min-w-0">
               <Checkbox
-                checked={field.value?.includes?.(item.id.toString())}
+                checked={Boolean(field.value?.includes?.(item.id.toString()))}
                 onCheckedChange={(checked: boolean) =>
                   handleCheckChange({ checked, field, item })
                 }
@@ -112,7 +125,9 @@ const FilterItem = memo(
           </FormControl>
         </FormItem>
         {item.count !== undefined && (
-          <span className="text-sm shrink-0 ml-2 text-right">{item.count}</span>
+          <span className="min-w-8 text-sm shrink-0 ml-2 text-right tabular-nums">
+            {item.count}
+          </span>
         )}
       </div>
     );
@@ -124,14 +139,34 @@ export const FilterField = memo(
     item,
     parent,
     level = 0,
+    autoExpand = false,
+    selectedIds,
   }: {
     item: FilterType;
     parent: FilterType;
     level?: number;
+    autoExpand?: boolean;
+    selectedIds: Set<string>;
   }) => {
     const form = useFormContext();
-    const [showAll, setShowAll] = useState(false);
     const hasNestedList = item.list && item.list.length > 0;
+
+    // Start expanded when this group already holds a selected option (an
+    // applied filter), so the selection is visible on open. `selectedIds` comes
+    // from the applied `value` prop and is stable while the popover is open, so
+    // this only needs to seed the initial state. Search-driven expansion still
+    // reacts to `autoExpand` changes below.
+    const [showAll, setShowAll] = useState(
+      autoExpand || subtreeHasSelected(item, selectedIds),
+    );
+    const [prevAutoExpand, setPrevAutoExpand] = useState(autoExpand);
+
+    if (autoExpand !== prevAutoExpand) {
+      setPrevAutoExpand(autoExpand);
+      if (autoExpand) {
+        setShowAll(true);
+      }
+    }
 
     return (
       <FormField
@@ -164,9 +199,13 @@ export const FilterField = memo(
                       item={child}
                       parent={{
                         ...item,
-                        field: `${parent.field}.${item.field}`,
+                        field: parent.field
+                          ? `${parent.field}.${item.field}`
+                          : item.field,
                       }}
                       level={level + 1}
+                      autoExpand={autoExpand}
+                      selectedIds={selectedIds}
                     />
                   ))}
               </div>

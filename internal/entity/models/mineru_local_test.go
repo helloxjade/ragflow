@@ -1,6 +1,18 @@
 //
 //  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
 //
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
 
 package models
 
@@ -9,8 +21,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func writeMinerUHealth(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"status":"ok","version":"4.0.12"}`))
+}
 
 func TestMinerULocalParseFileResolvesServerURLFromProviderAPIKey(t *testing.T) {
 	var gotServerURL string
@@ -112,7 +130,7 @@ func TestMinerULocalCheckConnectionPlainKey(t *testing.T) {
 			return
 		}
 		gotAuth = r.Header.Get("Authorization")
-		w.WriteHeader(http.StatusOK)
+		writeMinerUHealth(w)
 	}))
 	defer server.Close()
 
@@ -135,7 +153,7 @@ func TestMinerULocalCheckConnectionJSONConfigNoBearer(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		_, authSeen = r.Header["Authorization"]
-		w.WriteHeader(http.StatusOK)
+		writeMinerUHealth(w)
 	}))
 	defer server.Close()
 
@@ -150,9 +168,7 @@ func TestMinerULocalCheckConnectionJSONConfigNoBearer(t *testing.T) {
 	}
 }
 
-// Non-auth codes (e.g. 404 on a service without /health) still prove the
-// endpoint is reachable.
-func TestMinerULocalCheckConnectionNonAuthCodeIsReachable(t *testing.T) {
+func TestMinerULocalCheckConnectionRejectsNonMinerU(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 	}))
@@ -160,8 +176,12 @@ func TestMinerULocalCheckConnectionNonAuthCodeIsReachable(t *testing.T) {
 
 	baseURL := server.URL
 	driver := NewMinerLocalUModel(map[string]string{"default": baseURL}, URLSuffix{DocumentParse: "file_parse", Task: "tasks"})
-	if err := driver.CheckConnection(context.Background(), &APIConfig{BaseURL: &baseURL}); err != nil {
-		t.Fatalf("CheckConnection on 404: %v", err)
+	err := driver.CheckConnection(context.Background(), &APIConfig{BaseURL: &baseURL})
+	if err == nil || !strings.Contains(err.Error(), "not a MinerU service") {
+		t.Fatalf("CheckConnection on 404 = %v, want not a MinerU service", err)
+	}
+	if _, listErr := driver.ListModels(context.Background(), &APIConfig{BaseURL: &baseURL}); listErr == nil {
+		t.Fatal("ListModels on a non-MinerU server: expected error")
 	}
 }
 
@@ -198,7 +218,7 @@ func TestMinerULocalCheckConnectionUsesMinerUAPIServerFromAPIKeyJSON(t *testing.
 			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
+		writeMinerUHealth(w)
 	}))
 	defer server.Close()
 
@@ -212,7 +232,7 @@ func TestMinerULocalCheckConnectionUsesMinerUAPIServerFromAPIKeyJSON(t *testing.
 
 func TestMinerULocalOCRFileDelegatesToCheckConnection(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
+		writeMinerUHealth(w)
 	}))
 	defer server.Close()
 
@@ -224,5 +244,86 @@ func TestMinerULocalOCRFileDelegatesToCheckConnection(t *testing.T) {
 	}
 	if res == nil {
 		t.Fatal("OCRFile returned nil response")
+	}
+}
+
+// A reverse proxy that fronts MinerU under a path prefix (for example an API
+// gateway that only serves /model/proxy/55/*) answers nothing at the host
+// root, so the probes must append /health and /v1/health to the configured
+// endpoint path instead of replacing it.
+func TestMinerULocalCheckConnectionAppendsLegacyHealthToEndpointPath(t *testing.T) {
+	for _, prefix := range []string{"/model/proxy/55", "/model//proxy/55", "/model/proxy%2F"} {
+		t.Run(prefix, func(t *testing.T) {
+			var probed []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probed = append(probed, r.URL.EscapedPath())
+				if r.URL.EscapedPath() == prefix+"/health" {
+					writeMinerUHealth(w)
+					return
+				}
+				http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+			}))
+			defer server.Close()
+
+			baseURL := server.URL + prefix + "/"
+			driver := NewMinerLocalUModel(map[string]string{"default": baseURL}, URLSuffix{DocumentParse: "file_parse", Task: "tasks"})
+			if err := driver.CheckConnection(context.Background(), &APIConfig{BaseURL: &baseURL}); err != nil {
+				t.Fatalf("CheckConnection with path-prefixed endpoint: %v", err)
+			}
+			if len(probed) != 2 || probed[0] != prefix+"/v1/health" || probed[1] != prefix+"/health" {
+				t.Fatalf("probed paths = %v, want %s/v1/health then %s/health", probed, prefix, prefix)
+			}
+		})
+	}
+}
+
+func TestMinerULocalCheckConnectionAppendsV1HealthToEndpointPath(t *testing.T) {
+	const prefix = "/model/proxy/77"
+	var probed []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probed = append(probed, r.URL.Path)
+		if r.URL.Path == prefix+"/v1/health" {
+			writeMinerUHealth(w)
+			return
+		}
+		http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	// No trailing slash on the endpoint: the join must normalize either way.
+	baseURL := server.URL + prefix
+	driver := NewMinerLocalUModel(map[string]string{"default": baseURL}, URLSuffix{DocumentParse: "file_parse", Task: "tasks"})
+	if err := driver.CheckConnection(context.Background(), &APIConfig{BaseURL: &baseURL}); err != nil {
+		t.Fatalf("CheckConnection with path-prefixed endpoint: %v", err)
+	}
+	if len(probed) != 1 || probed[0] != prefix+"/v1/health" {
+		t.Fatalf("probed paths = %v, want a single probe at %s/v1/health", probed, prefix)
+	}
+}
+
+// A base path that genuinely ends in a version segment must not have it
+// deduplicated: the probes stay faithful to the configured endpoint, like
+// the parse paths in mineru_v1.go (joinURL's version dedup targets chat
+// suffixes, not MinerU probe paths).
+func TestMinerULocalCheckConnectionDoesNotDedupBaseV1Segment(t *testing.T) {
+	const prefix = "/gateway/v1"
+	var probed []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probed = append(probed, r.URL.Path)
+		if r.URL.Path == prefix+"/v1/health" {
+			writeMinerUHealth(w)
+			return
+		}
+		http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	baseURL := server.URL + prefix
+	driver := NewMinerLocalUModel(map[string]string{"default": baseURL}, URLSuffix{DocumentParse: "file_parse", Task: "tasks"})
+	if err := driver.CheckConnection(context.Background(), &APIConfig{BaseURL: &baseURL}); err != nil {
+		t.Fatalf("CheckConnection with /v1-suffixed endpoint: %v", err)
+	}
+	if len(probed) != 1 || probed[0] != prefix+"/v1/health" {
+		t.Fatalf("probed paths = %v, want a single probe at %s/v1/health", probed, prefix)
 	}
 }

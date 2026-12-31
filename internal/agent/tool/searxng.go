@@ -17,13 +17,15 @@
 package tool
 
 import (
+	"cmp"
 	"context"
-	"crypto/sha1"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"ragflow/internal/common"
 	"regexp"
 	"strconv"
 	"strings"
@@ -51,9 +53,9 @@ var searxngNewlinePattern = regexp.MustCompile(`\n+`)
 // searxng_url are model inputs; searxng_url may also be node configuration,
 // while top_n is Canvas-only configuration.
 type searxngParams struct {
-	Query      string `json:"query"`
-	SearXNGURL string `json:"searxng_url"`
-	TopN       int    `json:"top_n"`
+	Query      string `json:"query" doc:"The search keywords to execute with SearXNG. The keywords should be the most important words/terms(includes synonyms) from the original request." required:"true"`
+	SearXNGURL string `json:"searxng_url,omitempty" doc:"Optional SearXNG base URL. Omit it to use the configured instance."`
+	TopN       int    `json:"top_n" schema:"-"`
 }
 
 type searxngEnvelope struct {
@@ -77,7 +79,7 @@ func defaultSearXNGParams() searxngParams {
 	return searxngParams{TopN: defaultSearXNGTopN}
 }
 
-// NewSearXNGTool returns a SearXNG tool using Python's defaults.
+// NewSearXNGTool returns a SearXNG tool using the default configuration.
 func NewSearXNGTool() *SearXNGTool {
 	return newSearXNGToolWithDefaults(nil, defaultSearXNGParams())
 }
@@ -104,22 +106,7 @@ func newSearXNGToolWithDefaults(helper *HTTPHelper, defaults searxngParams) *Sea
 
 // Info exposes the Python model-call schema, not Canvas-only configuration.
 func (s *SearXNGTool) Info(_ context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{
-		Name: searxngToolName,
-		Desc: searxngToolDescription,
-		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"query": {
-				Type:     schema.String,
-				Desc:     "The search keywords to execute with SearXNG. The keywords should be the most important words/terms(includes synonyms) from the original request.",
-				Required: true,
-			},
-			"searxng_url": {
-				Type:     schema.String,
-				Desc:     "The base URL of your SearXNG instance (e.g., http://localhost:4000). This is required to connect to your SearXNG server.",
-				Required: false,
-			},
-		}),
-	}, nil
+	return BuildToolInfo(searxngToolName, searxngToolDescription, searxngParams{})
 }
 
 func buildSearXNGURL(baseURL, query string) string {
@@ -134,9 +121,11 @@ func buildSearXNGURL(baseURL, query string) string {
 }
 
 func mergeSearXNGDefaults(defaults, params searxngParams) searxngParams {
-	if defaults.SearXNGURL != "" {
-		params.SearXNGURL = defaults.SearXNGURL
-	}
+	params.SearXNGURL = cmp.Or(
+		strings.TrimSpace(defaults.SearXNGURL),
+		strings.TrimSpace(params.SearXNGURL),
+		strings.TrimSpace(os.Getenv("SEARXNG_URL")),
+	)
 	params.TopN = defaults.TopN
 	return params
 }
@@ -153,24 +142,23 @@ func (s *SearXNGTool) InvokableRun(ctx context.Context, argsJSON string, _ ...to
 	if strings.TrimSpace(params.Query) == "" {
 		return searxngJSON(searxngEnvelope{Results: []any{}}), nil
 	}
-	params.SearXNGURL = strings.TrimSpace(params.SearXNGURL)
 	if params.SearXNGURL == "" {
 		return searxngJSON(searxngEnvelope{Results: []any{}}), nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return searxngErrJSON(err), err
+	}
 	host, pinnedIP, err := s.resolve(params.SearXNGURL)
 	if err != nil {
 		return searxngErrJSON(err), err
 	}
 
 	endpoint := buildSearXNGURL(params.SearXNGURL, params.Query)
-	if ctx.Err() != nil {
-		return searxngJSON(searxngEnvelope{Results: []any{}}), nil
-	}
 	results, requestErr := s.fetch(ctx, endpoint, host, pinnedIP)
 	if requestErr != nil {
-		if ctx.Err() != nil {
-			return searxngJSON(searxngEnvelope{Results: []any{}}), nil
+		if err := ctx.Err(); err != nil {
+			return searxngErrJSON(err), err
 		}
 		return searxngErrJSON(requestErr), requestErr
 	}
@@ -279,18 +267,14 @@ func buildSearXNGReferences(envelope map[string]any) ([]map[string]any, []map[st
 			continue
 		}
 		content = searxngDataImagePattern.ReplaceAllString(content, "")
-		runes := []rune(content)
-		if len(runes) > 10000 {
-			content = string(runes[:10000])
-		}
+		content = common.TruncateRunes(content, 10000)
 		if content == "" {
 			continue
 		}
 
-		documentID := strconv.Itoa(hashSearXNGString(content, 100000000))
-		displayID := strconv.Itoa(hashSearXNGString(documentID, 500))
 		title := searxngText(item["title"])
 		resultURL := searxngText(item["url"])
+		documentID, displayID := referenceIDs(resultURL, content)
 		chunks = append(chunks, map[string]any{
 			"id":                displayID,
 			"chunk_id":          documentID,
@@ -361,15 +345,6 @@ func searxngText(value any) string {
 
 func searxngPromptField(value any) string {
 	return searxngNewlinePattern.ReplaceAllString(searxngText(value), " ")
-}
-
-func hashSearXNGString(value string, modulus int) int {
-	digest := sha1.Sum([]byte(value))
-	result := 0
-	for _, part := range digest {
-		result = (result*256 + int(part)) % modulus
-	}
-	return result
 }
 
 func searxngJSON(env searxngEnvelope) string {

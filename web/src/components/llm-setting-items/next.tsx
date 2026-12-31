@@ -44,6 +44,7 @@ import { useHandleFreedomChange } from './use-watch-change';
 
 interface LlmSettingFieldItemsProps {
   prefix?: string;
+  enabledPrefix?: string;
   modelTypes?: string[];
   llmId?: string;
   llmSelectTestId?: string;
@@ -53,15 +54,27 @@ interface LlmSettingFieldItemsProps {
     | 'top_p'
     | 'presence_penalty'
     | 'frequency_penalty'
+    | 'repetition_penalty'
     | 'max_tokens'
     | 'thinking'
   >;
   showCollapse?: boolean;
   collapseOpen?: boolean;
   onCollapseOpenChange?: (open: boolean) => void;
-  ownerTenantId?: string;
+  resourceTenantId?: string;
   llmRequired?: boolean;
 }
+
+export const defaultLlmSettingFields: NonNullable<
+  LlmSettingFieldItemsProps['showFields']
+> = [
+  'temperature',
+  'top_p',
+  'presence_penalty',
+  'frequency_penalty',
+  'max_tokens',
+  'thinking',
+];
 
 export const LLMIdFormField = {
   llm_id: z.string(),
@@ -72,6 +85,7 @@ export const LlmSettingEnabledSchema = {
   topPEnabled: z.boolean().optional(),
   presencePenaltyEnabled: z.boolean().optional(),
   frequencyPenaltyEnabled: z.boolean().optional(),
+  repetitionPenaltyEnabled: z.boolean().optional(),
   maxTokensEnabled: z.boolean().optional(),
 };
 
@@ -80,6 +94,7 @@ export const LlmSettingFieldSchema = {
   top_p: z.number().optional(),
   presence_penalty: z.coerce.number().optional(),
   frequency_penalty: z.coerce.number().optional(),
+  repetition_penalty: z.coerce.number().positive().optional(),
   max_tokens: z.number().optional(),
   parameter: z.string().optional(),
   thinking: z.enum(['default', 'enabled', 'disabled']).optional(),
@@ -91,24 +106,42 @@ export const LlmSettingSchema = {
   ...LlmSettingEnabledSchema,
 };
 
+function RepetitionPenaltyField({
+  showFields,
+  name,
+}: {
+  showFields: string[];
+  name: string;
+}) {
+  if (!showFields.includes('repetition_penalty')) {
+    return null;
+  }
+
+  return (
+    <SliderInputSwitchFormField
+      name={name}
+      checkName="repetitionPenaltyEnabled"
+      label="repetitionPenalty"
+      defaultValue={1}
+      max={2}
+      step={0.01}
+      min={0.01}
+    ></SliderInputSwitchFormField>
+  );
+}
+
 export function LlmSettingFieldItems({
   prefix,
+  enabledPrefix,
   modelTypes,
   llmSelectTestId,
   llmOptionTestIdPrefix,
-  showFields = [
-    'temperature',
-    'top_p',
-    'presence_penalty',
-    'frequency_penalty',
-    'max_tokens',
-    'thinking',
-  ],
+  showFields = defaultLlmSettingFields,
   llmId,
   showCollapse = false,
   collapseOpen,
   onCollapseOpenChange,
-  ownerTenantId,
+  resourceTenantId,
   llmRequired = false,
 }: LlmSettingFieldItemsProps) {
   const form = useFormContext();
@@ -121,7 +154,17 @@ export function LlmSettingFieldItems({
     [prefix],
   );
 
-  const handleChange = useHandleFreedomChange(getFieldWithPrefix);
+  const getCheckFieldWithPrefix = useCallback(
+    (name: string) => {
+      return `${enabledPrefix ?? ''}${name}`;
+    },
+    [enabledPrefix],
+  );
+
+  const handleChange = useHandleFreedomChange(
+    getFieldWithPrefix,
+    getCheckFieldWithPrefix,
+  );
 
   const parameterOptions = Object.values(ModelVariableType).map((x) => ({
     label: t(camelCase(x)),
@@ -174,6 +217,7 @@ export function LlmSettingFieldItems({
             <FormLabel className="flex-1">{t('freedom')}</FormLabel>
             <FormControl>
               <Select
+                disabled={field.disabled}
                 value={field.value}
                 onValueChange={(val) => {
                   handleChange(val);
@@ -248,6 +292,10 @@ export function LlmSettingFieldItems({
           }}
         ></SliderInputSwitchFormField>
       )}
+      <RepetitionPenaltyField
+        showFields={showFields}
+        name={getFieldWithPrefix('repetition_penalty')}
+      />
       {showFields.some((item) => item === 'max_tokens') && (
         <SliderInputSwitchFormField
           name={getFieldWithPrefix('max_tokens')}
@@ -272,7 +320,8 @@ export function LlmSettingFieldItems({
               </FormLabel>
               <FormControl>
                 <Select
-                  value={field.value ?? 'default'}
+                  disabled={field.disabled}
+                  value={field.value ?? 'disabled'}
                   onValueChange={field.onChange}
                 >
                   <SelectTrigger className="flex-1 !m-0">
@@ -306,7 +355,7 @@ export function LlmSettingFieldItems({
         name={llmId ?? getFieldWithPrefix('llm_id')}
         testId={llmSelectTestId}
         optionTestIdPrefix={llmOptionTestIdPrefix}
-        ownerTenantId={ownerTenantId}
+        resourceTenantId={resourceTenantId}
         required={llmRequired}
       ></LLMFormField>
       {showCollapse ? (

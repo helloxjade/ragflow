@@ -1,18 +1,38 @@
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
 package dao
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"gorm.io/gorm"
+
 	"ragflow/internal/common"
 	"ragflow/internal/entity"
+	"ragflow/internal/testutil"
 )
 
 // Test bridges keep migration internals out of the production API.
@@ -20,6 +40,12 @@ var MigrateIngestionParserConfigsForTest = migrateIngestionParserConfigs
 var MigrateParserChunkerTokenizerConfigForTest = migrateParserChunkerTokenizerConfig
 var MigrateExtractorConfigForTest = migrateExtractorConfig
 
+func IngestionMigrationParserIDsForTest() []string {
+	return slices.Sorted(maps.Keys(ingestionTargets))
+}
+
+// TestMigrateParserChunkerTokenizerConfig pins component ownership, explicit
+// values, existing scoped precedence and idempotence for each supported shape.
 func TestMigrateParserChunkerTokenizerConfig(t *testing.T) {
 	cases := []struct {
 		name, parser, input, want string
@@ -32,17 +58,47 @@ func TestMigrateParserChunkerTokenizerConfig(t *testing.T) {
 		},
 		{name: "engine off", input: `{"layout_recognize":false}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"}}}`},
 		{name: "engine spellings", input: `{"layout_recognize":"plain text"}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"}}}`},
-		{name: "tcadp reaches both families", input: `{"layout_recognize":"TCADP Parser"}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"tcadp parser"},"spreadsheet":{"parse_method":"tcadp"}}}`},
-		{name: "tcadp on a spreadsheet-only pipeline", parser: "table", input: `{"layout_recognize":"TCADP Parser"}`, want: `{"Parser:HipSignsRhyme":{"spreadsheet":{"parse_method":"tcadp"}}}`},
-		{name: "tcadp result options follow the engine", parser: "table", input: `{"layout_recognize":"TCADP Parser","table_result_type":"2","markdown_image_response_type":"2"}`, want: `{"Parser:HipSignsRhyme":{"spreadsheet":{"markdown_image_response_type":"2","parse_method":"tcadp","table_result_type":"2"}}}`},
+		{name: "tcadp reaches the PDF family", input: `{"layout_recognize":"TCADP Parser"}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"tcadp parser"}}}`},
+		{name: "tcadp alias carries PDF response options", input: `{"layout_recognize":"tcadp","table_result_type":"2","markdown_image_response_type":"1"}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"tcadp parser","table_result_type":"2","markdown_image_response_type":"1"}}}`},
+		{
+			name:  "explicit PDF TCADP method keeps options without a flat selector",
+			input: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"TCADP Parser"}},"table_result_type":"2"}`,
+			want:  `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"TCADP Parser","table_result_type":"2"}}}`,
+		},
+		{
+			name:  "a layout recognizer named TCADP Parser does not select the engine",
+			input: `{"Parser:HipSignsRhyme":{"pdf":{"layout_recognizer":"TCADP Parser"}},"layout_recognize":"tcadp","table_result_type":"2"}`,
+			want:  `{"Parser:HipSignsRhyme":{"pdf":{"layout_recognizer":"TCADP Parser"}}}`,
+		},
+		{name: "tcadp is retired on a spreadsheet-only pipeline", parser: "table", input: `{"layout_recognize":"TCADP Parser"}`, want: `{}`},
+		{name: "tcadp result options are retired without a PDF engine", parser: "table", input: `{"layout_recognize":"TCADP Parser","table_result_type":"2","markdown_image_response_type":"2"}`, want: `{}`},
 		{name: "tcadp result options without the engine", parser: "table", input: `{"layout_recognize":"DeepDOC","table_result_type":"2"}`, want: `{}`},
 		{name: "model reference stays a layout recognizer", input: `{"layout_recognize":"bge-m3@mineru"}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"layout_recognizer":"bge-m3@mineru"}}}`},
+		{name: "PaddleOCR model reference becomes the engine", input: `{"layout_recognize":"PaddleOCR-VL-1.5@paddle1.5@PaddleOCR"}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"paddleocr"}}}`},
 		{name: "existing engine wins over old model reference", input: `{"layout_recognize":"foo@MinerU","Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"}}}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"}}}`},
 		{name: "existing model reference wins over old engine", input: `{"layout_recognize":"DeepDOC","Parser:HipSignsRhyme":{"pdf":{"layout_recognizer":"foo@MinerU"}}}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"layout_recognizer":"foo@MinerU"}}}`},
 		{name: "existing engine supersedes unsupported old engine", input: `{"layout_recognize":"MagicOCR","Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"}}}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"}}}`},
-		{name: "PDF selector does not mask spreadsheet engine", input: `{"layout_recognize":"TCADP Parser","Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"}}}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"},"spreadsheet":{"parse_method":"tcadp"}}}`},
+		{name: "explicit PDF method overrides flat TCADP settings", input: `{"layout_recognize":"TCADP Parser","markdown_image_response_type":"1","Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"}}}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"plain_text"}}}`},
 		{name: "MinerU options reach the PDF setup", input: `{"layout_recognize":"MinerU","mineru_parse_method":"ocr","mineru_lang":"English"}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"mineru","mineru_parse_method":"ocr","mineru_lang":"English"}}}`},
 		{name: "existing MinerU options win", input: `{"mineru_lang":"English","Parser:HipSignsRhyme":{"pdf":{"parse_method":"mineru","mineru_lang":"Chinese"}}}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"mineru","mineru_lang":"Chinese"}}}`},
+		{name: "disabled MinerU controls reach the PDF setup", input: `{"layout_recognize":"MinerU","mineru_formula_enable":false,"mineru_table_enable":false}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"parse_method":"mineru","mineru_formula_enable":false,"mineru_table_enable":false}}}`},
+		{name: "enabled MinerU controls reach the PDF setup", input: `{"mineru_formula_enable":true,"mineru_table_enable":true}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"mineru_formula_enable":true,"mineru_table_enable":true}}}`},
+		{name: "MinerU controls remain independent", input: `{"mineru_formula_enable":true,"mineru_table_enable":false}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"mineru_formula_enable":true,"mineru_table_enable":false}}}`},
+		{name: "only formula is disabled", input: `{"mineru_formula_enable":false}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"mineru_formula_enable":false}}}`},
+		{name: "only table is enabled", input: `{"mineru_table_enable":true}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"mineru_table_enable":true}}}`},
+		{name: "null MinerU controls stay omitted", input: `{"mineru_formula_enable":null,"mineru_table_enable":null}`, want: `{}`},
+		{name: "an existing disabled formula wins", input: `{"mineru_formula_enable":true,"mineru_table_enable":false,"Parser:HipSignsRhyme":{"pdf":{"mineru_formula_enable":false}}}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"mineru_formula_enable":false,"mineru_table_enable":false}}}`},
+		{name: "an existing enabled table wins", input: `{"mineru_formula_enable":false,"mineru_table_enable":false,"Parser:HipSignsRhyme":{"pdf":{"mineru_table_enable":true}}}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"mineru_formula_enable":false,"mineru_table_enable":true}}}`},
+		{name: "MinerU controls retain book PDF defaults", parser: "book", input: `{"mineru_formula_enable":false}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"mineru_formula_enable":false,"remove_toc":true}}}`},
+		{name: "MinerU controls retain paper PDF defaults", parser: "paper", input: `{"mineru_table_enable":false}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"mineru_table_enable":false,"enable_multi_column":true}}}`},
+		{name: "MinerU controls need a PDF family", parser: "table", input: `{"mineru_formula_enable":false,"mineru_table_enable":true}`, want: `{}`},
+		{name: "picture does not gain a PDF family", parser: "picture", input: `{"mineru_formula_enable":false,"mineru_table_enable":false}`, want: `{}`},
+		{name: "table retires malformed formula control", parser: "table", input: `{"mineru_formula_enable":"false"}`, want: `{}`},
+		{name: "picture retires malformed table control", parser: "picture", input: `{"mineru_table_enable":0}`, want: `{}`},
+		{name: "audio retires structured controls", parser: "audio", input: `{"mineru_formula_enable":[],"mineru_table_enable":{}}`, want: `{}`},
+		{name: "email retires malformed controls", parser: "email", input: `{"mineru_formula_enable":1,"mineru_table_enable":"true"}`, want: `{}`},
+		{name: "custom canvas MinerU controls are untouched", pipeline: ptrString("canvas-1"), input: `{"mineru_formula_enable":false,"mineru_table_enable":true}`, want: `{"mineru_formula_enable":false,"mineru_table_enable":true}`},
+		{name: "unknown parser MinerU controls are untouched", parser: "knowledge_graph", input: `{"mineru_formula_enable":false,"mineru_table_enable":true}`, want: `{"mineru_formula_enable":false,"mineru_table_enable":true}`},
 		{name: "picture has no engine path", parser: "picture", input: `{"layout_recognize":"PaddleOCR"}`, want: `{}`},
 		{name: "audio has no engine path", parser: "audio", input: `{"layout_recognize":true}`, want: `{}`},
 		{name: "pages are normalized", input: `{"pages":[[3,5],[1,2],[6,7]]}`, want: `{"Parser:HipSignsRhyme":{"pdf":{"pages":[[1,7]]}}}`},
@@ -60,6 +116,7 @@ func TestMigrateParserChunkerTokenizerConfig(t *testing.T) {
 		{name: "numeric string chunk size", input: `{"chunk_token_num":"256"}`, want: `{"GeneralChunker:SixApplesFall":{"chunk_token_size":256}}`},
 		{name: "unusable chunk size is dropped", input: `{"chunk_token_num":"many"}`, want: `{}`},
 		{name: "title chunker cap", parser: "book", input: `{"chunk_token_num":256}`, want: `{"TitleChunker:GrumpyGarlicsBake":{"chunk_token_cap":256}}`},
+		{name: "title chunker zero cap is dropped", parser: "book", input: `{"chunk_token_num":0}`, want: `{}`},
 		{name: "title chunker cap out of range", parser: "book", input: `{"chunk_token_num":64}`, want: `{}`},
 		{name: "manual chunker has no cap", parser: "manual", input: `{"chunk_token_num":512}`, want: `{}`},
 		{name: "delimiter with backticks and unicode", input: "{\"delimiter\":\"`--`。？\"}", want: `{"GeneralChunker:SixApplesFall":{"delimiters":["` + "`--`" + `","。","？"]}}`},
@@ -95,10 +152,10 @@ func TestMigrateParserChunkerTokenizerConfig(t *testing.T) {
 		{
 			name:   "an existing family map is merged, not replaced",
 			parser: "book",
-			input:  `{"layout_recognize":true,"Parser:HipSignsRhyme":{"pdf":{"preprocess":["main_content"],"remove_toc":false}}}`,
-			want:   `{"Parser:HipSignsRhyme":{"pdf":{"preprocess":["main_content"],"remove_toc":false,"parse_method":"deepdoc"}}}`,
+			input:  `{"layout_recognize":true,"Parser:HipSignsRhyme":{"pdf":{"remove_header_footer":true,"remove_toc":false}}}`,
+			want:   `{"Parser:HipSignsRhyme":{"pdf":{"remove_header_footer":true,"remove_toc":false,"parse_method":"deepdoc"}}}`,
 		},
-		{name: "retired settings are deleted", input: `{"html4excel":true,"task_page_size":256,"analyze_hyperlink":true,"hyperlink_urls":true,"video_prompt":"x","mineru_formula_enable":true}`, want: `{}`},
+		{name: "retired settings are deleted", input: `{"html4excel":true,"task_page_size":256,"video_prompt":"x"}`, want: `{}`},
 		{name: "no owned keys", input: `{"chunk_method":"naive","topn_tags":5}`, want: `{"chunk_method":"naive","topn_tags":5}`},
 		{name: "empty config", input: `{}`, want: `{}`},
 		{name: "canvas rows are skipped", pipeline: ptrString("canvas-1"), input: `{"layout_recognize":true,"chunk_token_num":128}`, want: `{"layout_recognize":true,"chunk_token_num":128}`},
@@ -128,21 +185,33 @@ func TestMigrateParserChunkerTokenizerConfig(t *testing.T) {
 	}
 }
 
+// TestMigrateParserChunkerTokenizerConfigRejectsMalformedValues keeps invalid
+// values for supported PDF settings from modifying the source configuration.
 func TestMigrateParserChunkerTokenizerConfigRejectsMalformedValues(t *testing.T) {
 	for _, raw := range []string{
 		`{"layout_recognize":"MagicOCR"}`,
 		`{"layout_recognize":"foo@mistral ocr"}`,
 		`{"layout_recognize":"model@instance@somark"}`,
 		`{"layout_recognize":"model@instance@opendataloader"}`,
-		`{"layout_recognize":"model@instance@paddleocr"}`,
 		`{"pages":"1-5"}`,
-		`{"pages":[[0,5]]}`,
+		`{"pages":[[0,0]]}`,
+		`{"pages":[[-0.5,5]]}`,
 		`{"pages":[[5,1]]}`,
 		`{"layout_recognize":5}`,
 		`{"delimiter":5}`,
 		`{"parent_child":"yes"}`,
 		`{"parent_child":{"use_parent_child":"true"}}`,
 		`{"enable_children":"true"}`,
+		`{"mineru_formula_enable":"false"}`,
+		`{"mineru_formula_enable":0}`,
+		`{"mineru_formula_enable":1.5}`,
+		`{"mineru_formula_enable":[]}`,
+		`{"mineru_formula_enable":{}}`,
+		`{"mineru_table_enable":"true"}`,
+		`{"mineru_table_enable":1}`,
+		`{"mineru_table_enable":0.5}`,
+		`{"mineru_table_enable":[]}`,
+		`{"mineru_table_enable":{}}`,
 		`{"children_delimiter":5}`,
 		`{"table_column_mode":5}`,
 		`{"table_column_roles":"a"}`,
@@ -164,34 +233,79 @@ func TestMigrateParserChunkerTokenizerConfigRejectsMalformedValues(t *testing.T)
 	}
 }
 
+// TestMigrateParserChunkerTokenizerConfigLogsRetiredFields distinguishes actual
+// retired settings from MinerU controls that a PDF setup can now consume.
 func TestMigrateParserChunkerTokenizerConfigLogsRetiredFields(t *testing.T) {
-	core, logs := observer.New(zap.WarnLevel)
-	previous := common.Logger
-	common.Logger = zap.New(core)
-	t.Cleanup(func() { common.Logger = previous })
-	config := decodeIngestionConfig(t, `{"html4excel":true,"task_page_size":12,"mineru_formula_enable":false}`)
-	if _, err := migrateParserChunkerTokenizerConfig(config, "general", nil, "document", "doc-1"); err != nil {
+	for _, parser := range []string{"general", "table"} {
+		t.Run(parser, func(t *testing.T) {
+			core, logs := observer.New(zap.DebugLevel)
+			previous := common.Logger
+			common.Logger = zap.New(core)
+			t.Cleanup(func() { common.Logger = previous })
+			config := decodeIngestionConfig(t, `{"html4excel":true,"task_page_size":12,"mineru_formula_enable":false,"mineru_table_enable":true}`)
+			if _, err := migrateParserChunkerTokenizerConfig(config, parser, nil, "document", "doc-1"); err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{"html4excel", "task_page_size", "mineru_formula_enable", "mineru_table_enable"} {
+				entries := logs.FilterField(zap.String("field", field)).All()
+				if parser == "general" && strings.HasPrefix(field, "mineru_") {
+					if len(entries) != 0 {
+						t.Errorf("migrated %s was reported as retired: %v", field, entries)
+					}
+				} else if len(entries) != 1 || entries[0].Level != zap.DebugLevel || entries[0].ContextMap()["table"] != "document" || entries[0].ContextMap()["row_id"] != "doc-1" {
+					t.Errorf("missing row-specific debug log for %s: %v", field, entries)
+				}
+			}
+		})
+	}
+}
+
+func TestMigrateIngestionParserConfigsWrappedNumbers(t *testing.T) {
+	db := openIngestionMigrationDB(t)
+	writeDatabaseVersion(t, db, "v0.26.4")
+	raw, err := json.Marshal(`{"auto_keywords":3,"enable_summary":1,"chunk_token_num":512,"custom":{"id":9007199254740993}}`)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"html4excel", "task_page_size", "mineru_formula_enable"} {
-		entries := logs.FilterField(zap.String("field", field)).All()
-		if len(entries) != 1 || entries[0].ContextMap()["table"] != "document" || entries[0].ContextMap()["row_id"] != "doc-1" {
-			t.Errorf("missing row-specific warning for %s: %v", field, entries)
+	insertIngestionConfig(t, db, "document", "doc", "general", string(raw))
+	if err := migrateIngestionParserConfigs(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	var saved string
+	if err := db.Table("document").Select("parser_config").Where("id = ?", "doc").Row().Scan(&saved); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"id":9007199254740993`, `"top_n":3`, `"enabled":true`, `"chunk_token_size":512`} {
+		if !strings.Contains(saved, field) {
+			t.Errorf("missing %s in %s", field, saved)
 		}
 	}
 }
 
+// TestMigrateIngestionParserConfigsBatches checks persisted settings and SQL
+// write counts across the 256-row boundary in both tables.
 func TestMigrateIngestionParserConfigsBatches(t *testing.T) {
 	db := openIngestionMigrationDB(t)
+	statements := map[string]int{}
+	if err := db.Callback().Update().After("gorm:update").Register("test:count_parser_config_updates", func(tx *gorm.DB) {
+		statements[tx.Statement.Table]++
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 257; i++ {
 		for _, table := range []string{"knowledgebase", "document"} {
-			insertIngestionConfig(t, db, table, fmt.Sprintf("%032d", i), "general", python027IngestionConfig)
+			id := fmt.Sprintf("%032d", i)
+			config := fmt.Sprintf(`{"custom":%q,%s`, id, python027IngestionConfig[1:])
+			insertIngestionConfig(t, db, table, id, "general", config)
 		}
 	}
 	if err := migrateIngestionParserConfigs(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
 	for _, table := range []string{"knowledgebase", "document"} {
+		if got := statements[table]; got != 2 {
+			t.Fatalf("%s update statements = %d, want 2", table, got)
+		}
 		var rows []ingestionConfigMigrationRow
 		if err := db.Table(table).Find(&rows).Error; err != nil {
 			t.Fatal(err)
@@ -201,6 +315,9 @@ func TestMigrateIngestionParserConfigsBatches(t *testing.T) {
 		}
 		for _, row := range rows {
 			config := decodeIngestionConfig(t, *row.ParserConfig)
+			if config["custom"] != row.ID {
+				t.Fatalf("%s.%s: got another row's config: %v", table, row.ID, config)
+			}
 			extractor, _ := config[ingestionTargets["general"].extractorNode].(map[string]any)
 			keywords, _ := extractor["keywords"].(map[string]any)
 			if keywords["top_n"] != float64(8) {
@@ -213,6 +330,14 @@ func TestMigrateIngestionParserConfigsBatches(t *testing.T) {
 			pdf, _ := parserNode["pdf"].(map[string]any)
 			if pdf["parse_method"] != "plain_text" {
 				t.Fatalf("%s.%s: pdf=%v", table, row.ID, pdf)
+			}
+			for _, key := range []string{"mineru_formula_enable", "mineru_table_enable"} {
+				if value, exists := pdf[key]; !exists || value != false {
+					t.Fatalf("%s.%s: migrated %s=%v, present=%v", table, row.ID, key, value, exists)
+				}
+				if _, remains := config[key]; remains {
+					t.Fatalf("%s.%s: flat %s survived", table, row.ID, key)
+				}
 			}
 			chunker, _ := config["GeneralChunker:SixApplesFall"].(map[string]any)
 			if chunker["chunk_token_size"] != float64(256) {
@@ -228,32 +353,218 @@ func TestMigrateIngestionParserConfigsBatches(t *testing.T) {
 	}
 }
 
-func TestMigrateIngestionParserConfigsRejectsInvalidRows(t *testing.T) {
-	for _, raw := range []string{
-		`{"pages":[[9,2]]}`,
-		`not-json`,
-		`{"auto_keywords":"8","auto_questions":2}`,
-		`{"enable_metadata":true,"metadata":[{"name":"author"}]}`,
-		`{"enable_metadata":true,"metadata":{"type":"object","required":["author"],"properties":{"author":{"type":"object","properties":{"name":{"type":"string"}}}}}}`,
+func TestMigrateIngestionParserConfigsCacheRespectsPipeline(t *testing.T) {
+	db := openIngestionMigrationDB(t)
+	previous := common.Logger
+	common.Logger = zap.NewNop()
+	t.Cleanup(func() { common.Logger = previous })
+	const raw = `{"chunk_token_num":128}`
+	for _, row := range []struct {
+		id, parserID string
+	}{
+		{"a-general", "general"}, {"b-general", "general"},
+		{"c-book", "book"}, {"d-custom", "general"},
 	} {
-		t.Run(raw, func(t *testing.T) {
+		insertIngestionConfig(t, db, "document", row.id, row.parserID, raw)
+	}
+	if err := db.Table("document").Where("id = ?", "d-custom").Update("pipeline_id", "custom-pipeline").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateIngestionParserConfigs(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{
+		"a-general": `{"GeneralChunker:SixApplesFall":{"chunk_token_size":128}}`,
+		"b-general": `{"GeneralChunker:SixApplesFall":{"chunk_token_size":128}}`,
+		"c-book":    `{"TitleChunker:GrumpyGarlicsBake":{"chunk_token_cap":128}}`,
+		"d-custom":  raw,
+	} {
+		if got := readLegacyParserConfig(t, db, "document", id); !reflect.DeepEqual(got, decodeIngestionConfig(t, want)) {
+			t.Fatalf("document %s: got %v, want %s", id, got, want)
+		}
+	}
+}
+
+func TestMigrateIngestionParserConfigsMistralOCR(t *testing.T) {
+	db := openIngestionMigrationDB(t)
+	selectors := map[string]string{
+		"knowledgebase": "mistral-ocr-latest@default@Mistral OCR",
+		"document":      "mistral-ocr-2512@Mistral OCR",
+	}
+	for table, selector := range selectors {
+		insertIngestionConfig(t, db, table, "row-1", "general", fmt.Sprintf(`{"layout_recognize":%q}`, selector))
+	}
+	if err := migrateIngestionParserConfigs(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	for table, selector := range selectors {
+		var row ingestionConfigMigrationRow
+		if err := db.Table(table).Where("id = ?", "row-1").Take(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+		if row.ParserConfig == nil {
+			t.Fatalf("%s: parser config is missing", table)
+		}
+		got := decodeIngestionConfig(t, *row.ParserConfig)
+		want := decodeIngestionConfig(t, fmt.Sprintf(`{"Parser:HipSignsRhyme":{"pdf":{"layout_recognizer":%q}}}`, selector))
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %v, want %v", table, got, want)
+		}
+	}
+	if got := databaseVersion(t, db); got != ingestionParserConfigTargetVersion {
+		t.Fatalf("version=%s, want %s", got, ingestionParserConfigTargetVersion)
+	}
+}
+
+func TestMigrateIngestionParserConfigsClampsPageRangeStarts(t *testing.T) {
+	for _, migration := range []struct {
+		name string
+		run  func(context.Context, *gorm.DB) error
+	}{
+		{"flat keys", migrateIngestionParserConfigs},
+		{"legacy normalization", migrateIngestionLegacyConfigs},
+	} {
+		t.Run(migration.name, func(t *testing.T) {
 			db := openIngestionMigrationDB(t)
-			insertIngestionConfig(t, db, "knowledgebase", "a", "general", python027IngestionConfig)
-			insertIngestionConfig(t, db, "knowledgebase", "b", "general", raw)
-			if err := migrateIngestionParserConfigs(t.Context(), db); err == nil {
-				t.Fatal("invalid input was marked as migrated")
-			}
-			var rows []ingestionConfigMigrationRow
-			if err := db.Table("knowledgebase").Order("id").Find(&rows).Error; err != nil {
+			insertIngestionConfig(t, db, "knowledgebase", "zero", "general", `{"pages":[[0,1000000]]}`)
+			insertIngestionConfig(t, db, "document", "negative", "general", `{"pages":[[-2,3],[5,8]]}`)
+			if err := migration.run(t.Context(), db); err != nil {
 				t.Fatal(err)
 			}
-			if *rows[0].ParserConfig != python027IngestionConfig || *rows[1].ParserConfig != raw {
-				t.Fatal("failed batch modified source configs")
-			}
-			if databaseVersion(t, db) != "" {
-				t.Fatal("failed migration advanced version")
+			for _, tc := range []struct {
+				table string
+				id    string
+				pages string
+			}{
+				{"knowledgebase", "zero", `[[1,1000000]]`},
+				{"document", "negative", `[[1,3],[5,8]]`},
+			} {
+				got := readLegacyParserConfig(t, db, tc.table, tc.id)
+				want := decodeIngestionConfig(t, fmt.Sprintf(`{"Parser:HipSignsRhyme":{"pdf":{"pages":%s}}}`, tc.pages))
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("%s.%s config = %v; want %v", tc.table, tc.id, got, want)
+				}
 			}
 		})
+	}
+}
+
+func TestMigrateIngestionParserConfigsSkipsInvalidRows(t *testing.T) {
+	for _, tc := range []struct {
+		raw    string
+		reason string
+	}{
+		{`{"pages":[[0,0]],"auto_keywords":8}`, "invalid page range [1,0]"},
+		{`{"pages":[[9,2]]}`, "invalid page range [9,2]"},
+		{`{"mineru_formula_enable":"false"}`, "mineru_formula_enable"},
+		{`{"mineru_table_enable":0}`, "mineru_table_enable"},
+		{`not-json`, "invalid parser_config JSON object"},
+		{`{"auto_keywords":"8","auto_questions":2}`, "auto_keywords"},
+		{`{"enable_metadata":true,"metadata":[{"name":"author"}]}`, "metadata"},
+		{`{"enable_metadata":true,"metadata":{"type":"object","required":["author"],"properties":{"author":{"type":"object","properties":{"name":{"type":"string"}}}}}}`, "metadata"},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			db := openIngestionMigrationDB(t)
+			core, logs := observer.New(zap.DebugLevel)
+			previous := common.Logger
+			common.Logger = zap.New(core)
+			t.Cleanup(func() { common.Logger = previous })
+
+			const valid = `{"pages":[[2,3]]}`
+			insertIngestionConfig(t, db, "knowledgebase", "a", "general", valid)
+			insertIngestionConfig(t, db, "knowledgebase", "b", "general", tc.raw)
+			insertIngestionConfig(t, db, "knowledgebase", "c", "general", valid)
+			insertIngestionConfig(t, db, "document", "d", "general", valid)
+			if err := migrateIngestionParserConfigs(t.Context(), db); err != nil {
+				t.Fatal(err)
+			}
+			const migrated = `{"Parser:HipSignsRhyme":{"pdf":{"pages":[[2,3]]}}}`
+			for _, want := range []struct {
+				table string
+				id    string
+				raw   string
+			}{
+				{"knowledgebase", "a", migrated},
+				{"knowledgebase", "b", tc.raw},
+				{"knowledgebase", "c", migrated},
+				{"document", "d", migrated},
+			} {
+				var row ingestionConfigMigrationRow
+				if err := db.Table(want.table).Where("id = ?", want.id).Take(&row).Error; err != nil {
+					t.Fatal(err)
+				}
+				if row.ParserConfig == nil || *row.ParserConfig != want.raw {
+					t.Errorf("%s.%s: expected parser_config %s", want.table, want.id, want.raw)
+				}
+			}
+			entries := logs.FilterField(zap.String("table", "knowledgebase")).FilterField(zap.String("row_id", "b")).All()
+			if len(entries) != 1 || entries[0].Level != zap.DebugLevel || !strings.Contains(fmt.Sprint(entries[0].ContextMap()["error"]), tc.reason) {
+				t.Errorf("expected a debug log for knowledgebase.b containing %q, got %v", tc.reason, entries)
+			}
+			if got := databaseVersion(t, db); got != ingestionParserConfigTargetVersion {
+				t.Errorf("version = %q; want %q", got, ingestionParserConfigTargetVersion)
+			}
+		})
+	}
+}
+
+// TestMigrateIngestionParserConfigsRetiresMalformedMinerUControlsWithoutPDF
+// exercises real batch commit and row-specific retirement logs. Values that
+// have no PDF consumer must not prevent an otherwise valid database upgrade.
+func TestMigrateIngestionParserConfigsRetiresMalformedMinerUControlsWithoutPDF(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	previous := common.Logger
+	common.Logger = zap.New(core)
+	t.Cleanup(func() { common.Logger = previous })
+	db := openIngestionMigrationDB(t)
+	const raw = `{"mineru_formula_enable":"false","mineru_table_enable":{},"unowned_setting":"retained"}`
+	var parsers []string
+	for parser, target := range ingestionTargets {
+		if target.pdf {
+			continue
+		}
+		parsers = append(parsers, parser)
+		for _, table := range []string{"knowledgebase", "document"} {
+			insertIngestionConfig(t, db, table, parser, parser, raw)
+		}
+	}
+	if len(parsers) == 0 {
+		t.Fatal("fixture has no non-PDF parser targets")
+	}
+	if err := migrateIngestionParserConfigs(t.Context(), db); err != nil {
+		t.Fatalf("unused malformed controls blocked migration: %v", err)
+	}
+	for _, table := range []string{"knowledgebase", "document"} {
+		var rows []ingestionConfigMigrationRow
+		if err := db.Table(table).Find(&rows).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != len(parsers) {
+			t.Fatalf("%s rows=%d; want %d", table, len(rows), len(parsers))
+		}
+		for _, row := range rows {
+			config := decodeIngestionConfig(t, *row.ParserConfig)
+			if !reflect.DeepEqual(config, map[string]any{"unowned_setting": "retained"}) {
+				t.Errorf("%s.%s: unused controls or unwanted setup remain: %v", table, row.ID, config)
+			}
+			for _, field := range []string{"mineru_formula_enable", "mineru_table_enable"} {
+				entries := logs.FilterField(zap.String("field", field)).
+					FilterField(zap.String("table", table)).
+					FilterField(zap.String("row_id", row.ID)).All()
+				if len(entries) != 1 || entries[0].Level != zap.DebugLevel {
+					t.Errorf("%s.%s: expected one retirement debug log for %s, got %v", table, row.ID, field, entries)
+				}
+			}
+		}
+	}
+	if got := databaseVersion(t, db); got != ingestionParserConfigTargetVersion {
+		t.Fatalf("migration version=%q; want %q", got, ingestionParserConfigTargetVersion)
+	}
+	if err := migrateIngestionParserConfigs(t.Context(), db); err != nil {
+		t.Fatalf("second migration failed: %v", err)
+	}
+	if got, want := logs.FilterMessage("Ingestion parser config: dropping setting with no Go consumer").Len(), len(parsers)*2*2; got != want {
+		t.Fatalf("retirement logs=%d; want %d without repeat logs", got, want)
 	}
 }
 
@@ -305,23 +616,38 @@ func TestMigrateIngestionParserConfigsVersionAndEmptyRows(t *testing.T) {
 
 // python027IngestionConfig is a dataset parser_config as Python v0.27.2 stored
 // it: every value differs from the Go default so a lost field is visible.
-const python027IngestionConfig = `{"auto_keywords":8,"layout_recognize":"plain text","chunk_token_num":256,"delimiter":"\n","overlapped_percent":0.29,"filename_embd_weight":0.2,"pages":[[1,3]],"table_context_size":10,"image_context_size":20,"html4excel":false}`
+const python027IngestionConfig = `{"auto_keywords":8,"layout_recognize":"plain text","chunk_token_num":256,"delimiter":"\n","overlapped_percent":0.29,"filename_embd_weight":0.2,"pages":[[1,3]],"table_context_size":10,"image_context_size":20,"html4excel":false,"mineru_formula_enable":false,"mineru_table_enable":false}`
 
 func openIngestionMigrationDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	if err := db.AutoMigrate(&entity.Knowledgebase{}, &entity.Document{}, &entity.SystemSettings{}); err != nil {
+	db := testutil.OpenTestSQLite(t)
+	if err := db.AutoMigrate(
+		&entity.Knowledgebase{},
+		&entity.Document{},
+		&entity.SystemSettings{},
+		&entity.UserCanvas{},
+		&entity.UserCanvasVersion{},
+	); err != nil {
 		t.Fatal(err)
 	}
 	return db
+}
+
+func insertCanvasDSL(t *testing.T, db *gorm.DB, table, id, raw string) {
+	t.Helper()
+	values := map[string]any{"id": id, "dsl": raw}
+	if table == "user_canvas" {
+		values["user_id"] = "user"
+		values["tenant_id"] = "tenant"
+		values["title"] = id
+		values["canvas_category"] = "dataflow_canvas"
+	} else {
+		values["user_canvas_id"] = "canvas"
+		values["title"] = id
+	}
+	if err := db.Table(table).Create(values).Error; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func insertIngestionConfig(t *testing.T, db *gorm.DB, table, id, parserID, raw string) {
@@ -376,7 +702,7 @@ func TestMigrateExtractorConfig(t *testing.T) {
 		{name: "flat schema", input: `{"enable_metadata":true,"metadata":{"type":"object","properties":{"author":{"type":"string","description":"who","enum":["A"]}},"additionalProperties":false}}`, want: `{"Extractor:AutoExtractDefault":{"metadata":{"enabled":true,"metadata":[{"key":"author","type":"string","description":"who","enum":["A"]}],"built_in_metadata":[]}}}`},
 		{name: "description alias", input: `{"enable_metadata":true,"metadata":[{"key":"author","descriptions":"who"}]}`, want: `{"Extractor:AutoExtractDefault":{"metadata":{"enabled":true,"metadata":[{"key":"author","description":"who"}],"built_in_metadata":[]}}}`},
 		{name: "tag settings untouched", input: `{"topn_tags":5,"tag_kb_ids":["tag-kb"],"tags":{"tag_file_id":"file"}}`, want: `{"topn_tags":5,"tag_kb_ids":["tag-kb"],"tags":{"tag_file_id":"file"}}`},
-		{name: "early Go nodes untouched", input: `{"Extractor:AutoExtractDefault":{"auto_keywords":8,"keywords_sys_prompt":"saved","enable_summary":true,"sys_prompt":"saved summary","auto_tags":5,"tag_file_id":"file","metadata_config":{"enabled":true}}}`, want: `{"Extractor:AutoExtractDefault":{"auto_keywords":8,"keywords_sys_prompt":"saved","enable_summary":true,"sys_prompt":"saved summary","auto_tags":5,"tag_file_id":"file","metadata_config":{"enabled":true}}}`},
+		{name: "early Go nodes untouched by the flat pass", input: `{"Extractor:AutoExtractDefault":{"auto_keywords":8,"keywords_sys_prompt":"saved","enable_summary":true,"sys_prompt":"saved summary","auto_tags":5,"tag_file_id":"file","metadata_config":{"enabled":true}}}`, want: `{"Extractor:AutoExtractDefault":{"auto_keywords":8,"keywords_sys_prompt":"saved","enable_summary":true,"sys_prompt":"saved summary","auto_tags":5,"tag_file_id":"file","metadata_config":{"enabled":true}}}`},
 		{name: "custom node", pipeline: ptrString("canvas-1"), input: `{"auto_questions":2,"Extractor:Custom":{"summary":{"enabled":true}}}`, want: `{"Extractor:Custom":{"questions":{"top_n":2},"summary":{"enabled":true}}}`},
 		{name: "QA has no target", parser: "qa", input: python027ParserConfig, want: python027ParserConfig},
 		{name: "table has no target", parser: "table", input: python027ParserConfig, want: python027ParserConfig},
@@ -411,14 +737,29 @@ func TestMigrateExtractorConfig(t *testing.T) {
 
 func ptrString(value string) *string { return &value }
 
-func TestMigrateIngestionParserConfigsSharesDev1Cleanup(t *testing.T) {
-	if ingestionParserConfigTargetVersion != "v1.0.0-rc2.dev1" {
-		t.Fatalf("migration version = %s", ingestionParserConfigTargetVersion)
-	}
+func TestMigrateIngestionParserConfigsCombinesDatasetCleanupAndConversion(t *testing.T) {
 	db := openIngestionMigrationDB(t)
 	insertIngestionConfig(t, db, "knowledgebase", "kb", "general", `{"raptor":{},"auto_keywords":8}`)
+	reads, updates := 0, 0
+	if err := db.Callback().Query().After("gorm:query").Register("test:count_dataset_reads", func(tx *gorm.DB) {
+		if tx.Statement.Table == "knowledgebase" {
+			reads += int(tx.RowsAffected)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Callback().Update().After("gorm:update").Register("test:count_dataset_updates", func(tx *gorm.DB) {
+		if tx.Statement.Table == "knowledgebase" {
+			updates += int(tx.RowsAffected)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := migrateIngestionParserConfigs(t.Context(), db); err != nil {
 		t.Fatal(err)
+	}
+	if reads != 1 || updates != 1 {
+		t.Fatalf("knowledgebase migration read %d rows and updated %d rows, want one read and one update", reads, updates)
 	}
 	var row ingestionConfigMigrationRow
 	if err := db.Table("knowledgebase").Where("id = ?", "kb").Take(&row).Error; err != nil {
@@ -433,15 +774,39 @@ func TestMigrateIngestionParserConfigsSharesDev1Cleanup(t *testing.T) {
 	}
 }
 
+func TestMigrateIngestionParserConfigsCleansDatasetAfterConversionError(t *testing.T) {
+	db := openIngestionMigrationDB(t)
+	const raw = `{"raptor":{},"pages":[[9,2]],"auto_keywords":8}`
+	insertIngestionConfig(t, db, "knowledgebase", "kb", "general", raw)
+	insertIngestionConfig(t, db, "document", "doc", "general", raw)
+	if err := migrateIngestionParserConfigs(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	dataset := readLegacyParserConfig(t, db, "knowledgebase", "kb")
+	if want := decodeIngestionConfig(t, `{"pages":[[9,2]],"auto_keywords":8}`); !reflect.DeepEqual(dataset, want) {
+		t.Fatalf("dataset config = %v, want %v", dataset, want)
+	}
+	document := readLegacyParserConfig(t, db, "document", "doc")
+	if want := decodeIngestionConfig(t, raw); !reflect.DeepEqual(document, want) {
+		t.Fatalf("document config = %v, want %v", document, want)
+	}
+}
+
 func TestMigrateIngestionParserConfigsUpdateError(t *testing.T) {
 	for _, table := range []string{"knowledgebase", "document"} {
 		t.Run(table, func(t *testing.T) {
 			db := openIngestionMigrationDB(t)
-			for _, id := range []string{"row-a", "row-b"} {
-				insertIngestionConfig(t, db, table, id, "general", python027IngestionConfig)
+			largeConfig := fmt.Sprintf(`{"custom":%q,%s`, strings.Repeat("x", ingestionConfigUpdateBatchBytes), python027IngestionConfig[1:])
+			original := map[string]string{
+				"row-a": largeConfig,
+				"row-b": python027IngestionConfig,
+				"row-c": python027IngestionConfig,
+			}
+			for id, config := range original {
+				insertIngestionConfig(t, db, table, id, "general", config)
 			}
 			trigger := fmt.Sprintf(`CREATE TRIGGER reject_parser_config_update
-				BEFORE UPDATE OF parser_config ON %s WHEN OLD.id = 'row-b'
+				BEFORE UPDATE OF parser_config ON %s WHEN OLD.id = 'row-c'
 				BEGIN SELECT RAISE(FAIL, 'forced parser config update failure'); END`, table)
 			if err := db.Exec(trigger).Error; err != nil {
 				t.Fatal(err)
@@ -450,7 +815,7 @@ func TestMigrateIngestionParserConfigsUpdateError(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected update failure")
 			}
-			for _, detail := range []string{table, "row-b", "forced parser config update failure"} {
+			for _, detail := range []string{table, "rows row-b through row-c", "forced parser config update failure"} {
 				if !strings.Contains(err.Error(), detail) {
 					t.Errorf("error %q does not identify %q", err, detail)
 				}
@@ -460,7 +825,7 @@ func TestMigrateIngestionParserConfigsUpdateError(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, row := range rows {
-				if *row.ParserConfig != python027IngestionConfig {
+				if *row.ParserConfig != original[row.ID] {
 					t.Fatalf("failed batch changed row %s", row.ID)
 				}
 			}

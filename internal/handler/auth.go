@@ -18,12 +18,13 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net/http"
 	"ragflow/internal/common"
 	"ragflow/internal/entity"
-	"ragflow/internal/server/local"
+	"ragflow/internal/permission"
 	"ragflow/internal/service"
+	"ragflow/internal/service/billing"
 
 	"github.com/gin-gonic/gin"
 )
@@ -33,20 +34,25 @@ type AuthHandler struct {
 	userService userTokenResolver
 }
 
-// ResolveMCPUser applies the same API-key/JWT resolution used by the public
-// MCP route, for the standalone native MCP transport.
+// ResolveMCPUser applies the same API-key and user-token resolution used by
+// the public MCP route, for the standalone native MCP transport. Beta tokens
+// are rejected: they are embedded in share links and must not grant the full
+// identity that MCP tools act with.
 func (h *AuthHandler) ResolveMCPUser(ctx context.Context, authorization string) (*entity.User, error) {
 	if authorization == "" {
 		return nil, fmt.Errorf("missing authorization header")
 	}
-	if u, code, err := h.userService.GetUserByToken(ctx, authorization); err == nil && code == common.CodeSuccess {
-		return u, nil
+	if identity, code, err := h.userService.ResolveAccessToken(ctx, authorization); err == nil && code == common.CodeSuccess {
+		return identity.User, nil
 	}
-	if u, code, err := h.userService.GetUserByAPIToken(ctx, authorization); err == nil && code == common.CodeSuccess {
-		return u, nil
-	}
-	if u, code, err := h.userService.GetUserByBetaAPIToken(ctx, authorization); err == nil && code == common.CodeSuccess {
-		return u, nil
+	if identity, code, err := h.userService.ResolveAPIToken(ctx, authorization); err == nil && code == common.CodeSuccess {
+		if allowed, err := billing.Get().APIAuthAllowed(ctx, identity.TenantID); !allowed {
+			if err == nil {
+				err = errors.New("access is not allowed")
+			}
+			return nil, err
+		}
+		return identity.User, nil
 	}
 	return nil, fmt.Errorf("invalid authorization")
 }
@@ -54,12 +60,11 @@ func (h *AuthHandler) ResolveMCPUser(ctx context.Context, authorization string) 
 // userTokenResolver is the subset of UserService the auth
 // middleware actually depends on. We keep it as a small interface
 // so the test suite can swap in a stub without spinning up the
-// full UserService (which requires a live Redis + JWT secret).
+// full UserService (which requires a live Redis + token signing key).
 type userTokenResolver interface {
-	GetUserByToken(ctx context.Context, authorization string) (*entity.User, common.ErrorCode, error)
-	GetUserByAPIToken(ctx context.Context, token string) (*entity.User, common.ErrorCode, error)
-	GetUserByBetaAPIToken(ctx context.Context, token string) (*entity.User, common.ErrorCode, error)
-	GetAPITokenByBeta(ctx context.Context, authorization string) (*entity.APIToken, error)
+	ResolveAccessToken(ctx context.Context, authorization string) (*service.AuthIdentity, common.ErrorCode, error)
+	ResolveAPIToken(ctx context.Context, token string) (*service.AuthIdentity, common.ErrorCode, error)
+	ResolveBetaAPIToken(ctx context.Context, token string) (*service.AuthIdentity, common.ErrorCode, error)
 }
 
 // NewAuthHandler create auth handler
@@ -69,113 +74,25 @@ func NewAuthHandler() *AuthHandler {
 	}
 }
 
-// BetaAuthMiddleware resolves a user token, API token, or `beta` API token
-// from the Authorization header and sets the user on the gin.Context.
+// BetaAuthMiddleware is defined per build target: beta_auth_default.go on
+// server (strict token resolution) and beta_auth_desktop.go on desktop (local
+// loopback owner fallback for browser previews that carry no valid session
+// token).
 //
-// A beta token can also be a regular user JWT or API token. Order of
-// precedence:
-//
-//  1. Beta API token         → GetUserByBetaAPIToken
-//  2. JWT (regular session) → existing UserService.GetUserByToken
-//  3. API token              → GetUserByAPIToken
-//  4. Fall through           → code 102 "Authorization is not valid!"
-//
-// IMPORTANT: the regular-user branch is NOT gated on a "Bearer "
-// prefix. UserService.GetUserByToken accepts the raw Authorization
-// header value and ExtractAccessToken handles Bearer stripping
-// internally. The existing AuthMiddleware() above also passes the
-// raw header to GetUserByToken without pre-filtering, so a non-Bearer
-// regular user token must keep working here too.
-func (h *AuthHandler) BetaAuthMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		ctx := c.Request.Context()
-		auth := c.GetHeader("Authorization")
-		if auth == "" {
-			if cookie, err := c.Cookie(oauthAuthCookie); err == nil {
-				auth = cookie
-			}
-		}
+// Naming note: "Beta" is historical, not a beta build quality label or a
+// desktop/server build tag. It refers to the legacy api_token.beta column
+// (originally Python's AUTH_BETA credential type), which holds the share-link /
+// embedded-bot token rather than a session JWT. Routes sit behind this
+// middleware (document preview, thumbnails, images, searchbot endpoints) when
+// they must be reachable by share/embedded pages carrying that beta token as
+// well as by logged-in users; see router.go's apiBetaAuth group.
 
-		if auth == "" {
-			// Mirror Python's login_required(auth_types=AUTH_BETA): any auth
-			// failure on beta endpoints is a business error, not an HTTP 401.
-			common.ResponseWithCodeData(c, common.CodeDataError, nil, "Authorization is not valid!")
-			c.Abort()
-			return
-		}
-		// AUTH_JWT
-		if u, code, err := h.userService.GetUserByToken(ctx, auth); err == nil && code == common.CodeSuccess {
-			c.Set("user", u)
-			c.Next()
-			return
-		}
-		// Then try a regular API token (non-beta public bot flow).
-		if u, code, err := h.userService.GetUserByAPIToken(ctx, auth); err == nil && code == common.CodeSuccess {
-			c.Set("user", u)
-			c.Set("auth_via_api_token", true)
-			c.Next()
-			return
-		}
-		// Fall back to beta API token (public bot access).
-		if u, code, err := h.userService.GetUserByBetaAPIToken(ctx, auth); err == nil && code == common.CodeSuccess {
-			c.Set("user", u)
-			if tok, terr := h.userService.GetAPITokenByBeta(ctx, auth); terr == nil && tok != nil && tok.DialogID != nil {
-				c.Set("agent_id", *tok.DialogID)
-			}
-			c.Next()
-			return
-		}
-		// Mirror Python's login_required(auth_types=AUTH_BETA).
-		common.ResponseWithCodeData(c, common.CodeDataError, nil, "Authorization is not valid!")
-		c.Abort()
-	}
-}
+// AuthMiddleware authenticates API requests and rejects system admins from
+// using the tenant API surface.
 
-// AuthMiddleware JWT auth middleware
-// Validates that the user is authenticated and is a superuser (admin)
-func (h *AuthHandler) AuthMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		ctx := c.Request.Context()
-		token := c.GetHeader("Authorization")
-		if token == "" {
-			common.ResponseWithHttpCodeData(c, http.StatusUnauthorized, 401, nil, "Missing Authorization header")
-			c.Abort()
-			return
-		}
-
-		authViaAPIToken := false
-
-		// Get user by access token
-		user, code, err := h.userService.GetUserByToken(ctx, token)
-		if err != nil {
-			user, code, err = h.userService.GetUserByAPIToken(ctx, token)
-			if err != nil {
-				common.ResponseWithHttpCodeData(c, http.StatusUnauthorized, code, nil, "Invalid access token")
-				c.Abort()
-				return
-			}
-			authViaAPIToken = true
-		}
-
-		if user.IsSuperuser != nil && *user.IsSuperuser {
-			common.ResponseWithHttpCodeData(c, http.StatusForbidden, common.CodeForbidden, nil, "Super user shouldn't access the URL")
-			c.Abort()
-			return
-		}
-
-		if !local.IsAdminAvailable() {
-			license := local.GetAdminStatus()
-			errMsg := fmt.Sprintf("server license %s", license.Reason)
-			common.Warn(errMsg)
-			common.ResponseWithHttpCodeData(c, http.StatusServiceUnavailable, common.CodeUnauthorized, "No", errMsg)
-			c.Abort()
-			return
-		}
-
-		c.Set("user", user)
-		c.Set("user_id", user.ID)
-		c.Set("email", user.Email)
-		c.Set("auth_via_api_token", authViaAPIToken)
-		c.Next()
-	}
+func setAuthIdentity(c *gin.Context, identity *service.AuthIdentity) {
+	c.Set("user", identity.User)
+	c.Set("user_id", identity.User.ID)
+	c.Set("tenant_id", identity.TenantID)
+	c.Request = c.Request.WithContext(permission.WithRequestCache(permission.WithIdentity(c.Request.Context(), identity.User.ID, identity.TenantID)))
 }

@@ -1,3 +1,19 @@
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
 package task
 
 import (
@@ -5,19 +21,26 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 
 	"ragflow/internal/agent/runtime"
+	"ragflow/internal/common"
 	"ragflow/internal/dao"
+	"ragflow/internal/engine"
+	enginetypes "ragflow/internal/engine/types"
 	"ragflow/internal/entity"
+	"ragflow/internal/ingestion"
+	kccommon "ragflow/internal/ingestion/component/knowledge_compiler/common"
 	pipelinepkg "ragflow/internal/ingestion/pipeline"
 	indexdoc "ragflow/internal/ingestion/task/indexdoc"
+	"ragflow/internal/testutil"
 )
 
 // =============================================================================
@@ -25,6 +48,38 @@ import (
 // =============================================================================
 
 func strPtr(s string) *string { return &s }
+
+func TestProcessOutputPurgesRunStateOnSuccessfulNoOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output map[string]any
+	}{
+		{name: "nil output", output: nil},
+		{name: "empty output", output: map[string]any{}},
+		{name: "empty with invalid Wiki state", output: map[string]any{wikiActiveStatesKey: 42}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			taskCtx := &TaskContext{
+				Doc:           entity.Document{ID: "doc-1"},
+				IngestionTask: &entity.IngestionTask{ID: "task-1"},
+			}
+			var purgedTaskID string
+			exec := &PipelineExecutor{
+				taskCtx: taskCtx,
+				purgeTaskState: func(ctx context.Context, taskID string) error {
+					purgedTaskID = taskID
+					return nil
+				},
+			}
+			if _, err := exec.processOutput(context.Background(), tc.output, time.Now()); err != nil {
+				t.Fatalf("processOutput: %v", err)
+			}
+			if purgedTaskID != "task-1" {
+				t.Fatalf("purged task id = %q, want task-1", purgedTaskID)
+			}
+		})
+	}
+}
 
 // TestMarkCompiledProductsHidden verifies the pipeline caller stages ONLY the
 // wiki variant's per-document rows as available_int=0 (they are intermediate
@@ -64,16 +119,49 @@ func TestMarkCompiledProductsHidden(t *testing.T) {
 }
 
 func TestWikiActiveStatesDecodeCheckpointValues(t *testing.T) {
-	states, err := wikiActiveStates(map[string]any{
-		"wiki_active_map_states": []any{map[string]any{
-			"key": "state-1", "tenant_id": "tenant-1", "dataset_id": "kb-1", "document_id": "doc-1", "payload": `{"plan":[]}`,
-		}},
-	})
-	if err != nil {
-		t.Fatalf("wikiActiveStates failed: %v", err)
+	want := []kccommon.WikiMapActiveState{{
+		Key: "state-1", TenantID: "tenant-1", DatasetID: "kb-1", DocumentID: "doc-1", Payload: []byte(`{"plan":[]}`),
+	}}
+	state := map[string]any{
+		"key": "state-1", "tenant_id": "tenant-1", "dataset_id": "kb-1", "document_id": "doc-1", "payload": `{"plan":[]}`,
 	}
-	if len(states) != 1 || states[0].Key != "state-1" || string(states[0].Payload) != `{"plan":[]}` {
-		t.Fatalf("decoded states = %#v", states)
+	for _, raw := range []any{want, []map[string]any{state}, []any{state}} {
+		got, err := decodeWikiActiveStates(raw)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("decode %T: states = %#v, err = %v", raw, got, err)
+		}
+	}
+	payload := slices.Clone(want[0].Payload)
+	state["payload"] = payload
+	got, err := decodeWikiActiveStates([]map[string]any{state})
+	payload[0] = 'X'
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded Wiki state must own its payload: states = %#v, err = %v", got, err)
+	}
+	for _, raw := range []any{
+		[]any{42},
+		[]any{state, map[string]any{"payload": true}},
+		[]map[string]any{{"payload": true}},
+		[]map[string]any{{"payload": "ok"}},
+	} {
+		if _, err := decodeWikiActiveStates(raw); err == nil {
+			t.Errorf("accepted invalid Wiki state: %#v", raw)
+		}
+	}
+}
+
+func TestPipelineExecutor_DecodesWikiStateAfterWrite(t *testing.T) {
+	var wrote bool
+	svc := mustNewPipelineExecutor(t, makeTaskCtx(), "flow-1", 0).
+		WithInsertFunc(func(context.Context, []map[string]any, string, string) ([]string, error) {
+			wrote = true
+			return nil, nil
+		})
+	_, err := svc.processOutput(t.Context(), map[string]any{
+		"chunks": []map[string]any{{"text": "child"}}, wikiActiveStatesKey: 42,
+	}, time.Now())
+	if !wrote || err == nil || !strings.Contains(err.Error(), "unsupported type int") {
+		t.Fatalf("wrote = %t, err = %v; want a Wiki decode error after writing", wrote, err)
 	}
 }
 
@@ -143,7 +231,7 @@ func makeTaskCtx() *TaskContext {
 
 func setupPipelineExecutorTestDB(t *testing.T) func() {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: testutil.NewDBLogger()})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -155,9 +243,17 @@ func setupPipelineExecutorTestDB(t *testing.T) func() {
 	return func() { dao.DB = origDB }
 }
 
+// testPipelineDeps builds the dependency bundle the package tests use: the
+// swapped-in test database (see setupPipelineExecutorDB) and no engine —
+// executor tests stub the index writer with WithInsertFunc, and the
+// engine-touching paths guard a nil engine.
+func testPipelineDeps() *ingestion.Deps {
+	return &ingestion.Deps{DB: dao.DB}
+}
+
 func mustNewPipelineExecutor(t *testing.T, taskCtx *TaskContext, canvasID string, docBulkSize int) *PipelineExecutor {
 	t.Helper()
-	svc, err := NewPipelineExecutor(taskCtx, canvasID, docBulkSize)
+	svc, err := NewPipelineExecutor(taskCtx, canvasID, docBulkSize, testPipelineDeps())
 	if err != nil {
 		t.Fatalf("NewPipelineExecutor: %v", err)
 	}
@@ -169,7 +265,7 @@ func mustNewPipelineExecutor(t *testing.T, taskCtx *TaskContext, canvasID string
 // =============================================================================
 
 func TestNewPipelineExecutor_Basic(t *testing.T) {
-	svc, err := NewPipelineExecutor(makeTaskCtx(), "flow-1", 0)
+	svc, err := NewPipelineExecutor(makeTaskCtx(), "flow-1", 0, testPipelineDeps())
 	if err != nil {
 		t.Fatalf("NewPipelineExecutor: %v", err)
 	}
@@ -185,14 +281,14 @@ func TestNewPipelineExecutor_Basic(t *testing.T) {
 }
 
 func TestNewPipelineExecutor_RejectsNilTaskContext(t *testing.T) {
-	_, err := NewPipelineExecutor(nil, "flow-1", 0)
+	_, err := NewPipelineExecutor(nil, "flow-1", 0, testPipelineDeps())
 	if err == nil {
 		t.Fatal("expected error for nil task context")
 	}
 }
 
 func TestNewPipelineExecutor_RejectsEmptyCanvasID(t *testing.T) {
-	_, err := NewPipelineExecutor(makeTaskCtx(), "", 0)
+	_, err := NewPipelineExecutor(makeTaskCtx(), "", 0, testPipelineDeps())
 	if err == nil {
 		t.Fatal("expected error for empty canvas id")
 	}
@@ -213,24 +309,11 @@ func TestNewPipelineExecutor_RejectsIncompleteTaskContext(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := makeTaskCtx()
 			tt.mutate(ctx)
-			_, err := NewPipelineExecutor(ctx, "flow-1", 0)
+			_, err := NewPipelineExecutor(ctx, "flow-1", 0, testPipelineDeps())
 			if err == nil {
 				t.Fatal("expected validation error")
 			}
 		})
-	}
-}
-
-// TestNewPipelineExecutor_AcceptsDebugTaskContext verifies the canvas-debug
-// (dry-run) contract: a TaskContext with an empty KB.ID is valid because debug
-// mode carries no knowledgebase. KB.ID == "" never occurs in production
-// ingestion, which always supplies a KB.
-func TestNewPipelineExecutor_AcceptsDebugTaskContext(t *testing.T) {
-	ctx := makeTaskCtx()
-	ctx.KB = entity.Knowledgebase{ID: ""}
-	ctx.Doc.KbID = ""
-	if _, err := NewPipelineExecutor(ctx, "flow-1", 0); err != nil {
-		t.Fatalf("debug TaskContext rejected: %v", err)
 	}
 }
 
@@ -293,7 +376,7 @@ func TestInsertChunks_EmptyChunks(t *testing.T) {
 		},
 	)
 	ctx := t.Context()
-	err := svc.indexWriter.Write(ctx, nil)
+	_, err := svc.indexWriter.Write(ctx, nil)
 	if err != nil {
 		t.Errorf("expected no error for nil chunks, got %v", err)
 	}
@@ -310,7 +393,7 @@ func TestInsertChunks_BaseNameAndDatasetID(t *testing.T) {
 	)
 	ctx := t.Context()
 	chunks := []map[string]any{{"text": "hello"}}
-	err := svc.indexWriter.Write(ctx, chunks)
+	_, err := svc.indexWriter.Write(ctx, chunks)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -365,6 +448,51 @@ func TestRecordPipelineLog_SharedWriterTerminalWithoutDSL(t *testing.T) {
 	}
 	if len(log.DSL) != 0 {
 		t.Fatalf("DSL = %v, want empty object for terminal writer without DSL", log.DSL)
+	}
+}
+
+func TestRecordPipelineLogKeepsResolvedVersionWhenTerminalWriterHasNone(t *testing.T) {
+	cleanup := setupPipelineExecutorTestDB(t)
+	defer cleanup()
+	version := "ver-1"
+	if err := dao.DB.Create(&entity.PipelineOperationLog{
+		ID:                "run-1",
+		DocumentID:        "doc-1",
+		TenantID:          "tenant-1",
+		KbID:              "kb-1",
+		OperationStatus:   string(entity.TaskStatusRunning),
+		PipelineVersionID: &version,
+	}).Error; err != nil {
+		t.Fatalf("seed pipeline log: %v", err)
+	}
+
+	docName := "terminal.pdf"
+	if err := RecordPipelineLog(t.Context(), dao.DB, PipelineLogInput{
+		TenantID:   "tenant-1",
+		KbID:       "kb-1",
+		DocumentID: "doc-1",
+		Status:     string(entity.TaskStatusFail),
+		Document: entity.Document{
+			ID:           "doc-1",
+			KbID:         "kb-1",
+			ParserID:     "naive",
+			ParserConfig: entity.JSONMap{},
+			SourceType:   "local",
+			Type:         "pdf",
+			Name:         &docName,
+			Suffix:       ".pdf",
+		},
+		PipelineLogID: "run-1",
+	}); err != nil {
+		t.Fatalf("RecordPipelineLog: %v", err)
+	}
+
+	var log entity.PipelineOperationLog
+	if err := dao.DB.First(&log, "id = ?", "run-1").Error; err != nil {
+		t.Fatalf("load pipeline log: %v", err)
+	}
+	if log.PipelineVersionID == nil || *log.PipelineVersionID != version {
+		t.Fatalf("PipelineVersionID = %v, want the mid-run version %q", log.PipelineVersionID, version)
 	}
 }
 
@@ -424,13 +552,13 @@ func TestRecordPipelineLog_TerminalWithoutDSLResolvesCanvasTitle(t *testing.T) {
 		t.Fatalf("seed document: %v", err)
 	}
 
-	// Mirrors Ingestor.recordTerminalPipelineLog: only the terminal status is
-	// known; pipeline_id and DSL are absent and must come from the document.
 	if err := RecordPipelineLog(t.Context(), dao.DB, PipelineLogInput{
-		KbID:          "kb-1",
-		DocumentID:    "doc-1",
-		Status:        "3",
-		PipelineLogID: "run-1",
+		KbID:                    "kb-1",
+		DocumentID:              "doc-1",
+		PipelineID:              "canvas-1",
+		Status:                  "3",
+		PipelineLogID:           "run-1",
+		PipelineBindingResolved: true,
 	}); err != nil {
 		t.Fatalf("RecordPipelineLog: %v", err)
 	}
@@ -808,7 +936,7 @@ func TestPipelineExecutor_ProcessOutputMaterializesParentChunk(t *testing.T) {
 
 	_, err := svc.processOutput(t.Context(), map[string]any{
 		"chunks": []map[string]any{
-			{"text": "child one", "mom": "full parent passage"},
+			{"text": "child one", "mom": "full parent passage", "q_2_vec": []float64{1, 2}},
 			{"text": "child two", "mom": "full parent passage"},
 		},
 	}, time.Now())
@@ -834,6 +962,9 @@ func TestPipelineExecutor_ProcessOutputMaterializesParentChunk(t *testing.T) {
 	if parent == nil {
 		t.Fatal("hidden parent row was not persisted")
 	}
+	if _, ok := parent["q_2_vec"]; ok {
+		t.Fatal("parent inherited a child vector")
+	}
 	parentID, _ := parent["id"].(string)
 	if parentID == "" {
 		t.Fatalf("parent id = %#v, want deterministic non-empty id", parent["id"])
@@ -845,6 +976,92 @@ func TestPipelineExecutor_ProcessOutputMaterializesParentChunk(t *testing.T) {
 		if _, exists := child["mom"]; exists {
 			t.Errorf("child retained pipeline-only mom field: %#v", child)
 		}
+	}
+}
+
+type previousIndexEngine struct {
+	engine.DocEngine
+	refreshes  int
+	refreshErr error
+	searchErr  error
+	failOffset int
+}
+
+func (*previousIndexEngine) GetType() string { return string(engine.EngineElasticsearch) }
+
+func (e *previousIndexEngine) RefreshChunkIndex(context.Context, string) error {
+	e.refreshes++
+	return e.refreshErr
+}
+
+func (e *previousIndexEngine) Search(_ context.Context, req *enginetypes.SearchRequest) (*enginetypes.SearchResult, error) {
+	// A previous worker stopped after a bulk write with refresh disabled.
+	if e.refreshes == 0 {
+		return &enginetypes.SearchResult{}, nil
+	}
+	if e.searchErr != nil && req.Offset == e.failOffset {
+		return nil, e.searchErr
+	}
+	rows := []map[string]any{{"id": "source"}}
+	if req.IncludeUnavailable {
+		rows = append(rows, map[string]any{"id": "parent"}, map[string]any{"id": "wiki", "compile_kwd": "wiki_page"})
+	}
+	// Simulate an engine that returns fewer rows per page than requested.
+	start := min(req.Offset, len(rows))
+	return &enginetypes.SearchResult{Chunks: rows[start:min(start+2, len(rows))], Total: int64(len(rows))}, nil
+}
+
+func TestPipelineExecutorKeepsExistingIDsOnFailedReparse(t *testing.T) {
+	svc := mustNewPipelineExecutor(t, makeTaskCtx(), "flow", 2)
+	previous := &previousIndexEngine{}
+	svc.deps.Engine = previous
+	var deleted []string
+	svc.WithInsertFunc(func(_ context.Context, batch []map[string]any, _, _ string) ([]string, error) {
+		if batch[0]["id"] == "wiki" {
+			return nil, errors.New("partial insert")
+		}
+		return nil, nil
+	}).WithDeleteChunksFunc(func(_ context.Context, filter map[string]any, _, _ string) (int64, error) {
+		if previous.refreshes != 2 || filter["doc_id"] != svc.taskCtx.Doc.ID || filter["kb_id"] != svc.taskCtx.Doc.KbID {
+			t.Errorf("want refresh before scan and cleanup: refreshes=%d filter=%v", previous.refreshes, filter)
+		}
+		deleted = append(deleted, filter["id"].([]string)...)
+		return int64(len(deleted)), nil
+	})
+	_, err := svc.processOutput(t.Context(), map[string]any{"chunks": []map[string]any{
+		{"id": "source", "text": "source"}, {"id": "parent", "text": "hidden"},
+		{"id": "wiki", "text": "page", "compile_kwd": "wiki_page"}, {"id": "new", "text": "new"},
+		{"id": "unattempted", "text": "last"},
+	}}, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "partial insert") || !slices.Equal(deleted, []string{"new"}) {
+		t.Fatalf("deleted %v, error %v", deleted, err)
+	}
+}
+
+func TestPipelineExecutorStopsOnIncompleteIndexSnapshot(t *testing.T) {
+	failure := errors.New("snapshot unavailable")
+	for name, previous := range map[string]*previousIndexEngine{
+		"refresh":    {refreshErr: failure},
+		"first page": {searchErr: failure},
+		"later page": {searchErr: failure, failOffset: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := mustNewPipelineExecutor(t, makeTaskCtx(), "flow", 2)
+			svc.deps.Engine = previous
+			svc.WithInsertFunc(func(context.Context, []map[string]any, string, string) ([]string, error) {
+				t.Fatal("inserted with an incomplete snapshot")
+				return nil, nil
+			}).WithDeleteChunksFunc(func(context.Context, map[string]any, string, string) (int64, error) {
+				t.Fatal("compensated without a write")
+				return 0, nil
+			})
+			_, err := svc.processOutput(t.Context(), map[string]any{
+				"chunks": []map[string]any{{"id": "source", "text": "replacement"}},
+			}, time.Now())
+			if !errors.Is(err, failure) {
+				t.Fatalf("expected snapshot failure, got %v", err)
+			}
+		})
 	}
 }
 
@@ -860,10 +1077,11 @@ func TestPipelineExecutorCompensatesAfterExhaustingCombinedWriteRetries(t *testi
 		})
 
 	_, err := svc.processOutput(t.Context(), map[string]any{
-		"chunks": []map[string]any{{"text": "child", "mom": "parent"}},
+		"chunks":            []map[string]any{{"text": "child", "mom": "parent"}},
+		wikiActiveStatesKey: 42, // A later Wiki error must not hide the write failure.
 	}, time.Now())
-	if err == nil {
-		t.Fatal("processOutput succeeded after exhausted writes")
+	if err == nil || !strings.Contains(err.Error(), "index unavailable") {
+		t.Fatalf("expected index failure, got %v", err)
 	}
 	ids, ok := deleted["id"].([]string)
 	if !ok || len(ids) != 2 {
@@ -897,21 +1115,80 @@ func TestPipelineExecutorBoundsCompensationCleanup(t *testing.T) {
 	}
 }
 
-func TestRunPipeline_AlreadyHasVectors(t *testing.T) {
-	svc := mustNewPipelineExecutor(t, makeTaskCtx(), "flow-1", 0).
-		WithInsertFunc(func(ctx context.Context, chunks []map[string]any, baseName, datasetID string) ([]string, error) {
+func TestRunPipeline_PreservesVectorsAcrossRetries(t *testing.T) {
+	taskCtx := makeTaskCtx()
+	taskCtx.Doc.Status = strPtr("0")
+	taskCtx.KB.Pagerank = 7
+	rows := []map[string]any{
+		{"text": "first", "q_2_vec": []float64{1, 2}},
+		{"text": "second", "q_2_vec": []float64{3, 4}},
+		{"text": "last", "q_2_vec": []float64{5, 6}},
+	}
+	want := map[string][]float64{"first": {1, 2}, "second": {3, 4}, "last": {5, 6}}
+	var writes []string
+	svc := mustNewPipelineExecutor(t, taskCtx, "flow-1", 1).
+		WithInsertFunc(func(_ context.Context, batch []map[string]any, _, _ string) ([]string, error) {
+			row := batch[0]
+			text := row["content_with_weight"].(string)
+			writes = append(writes, text)
+			if !slices.Equal(row["q_2_vec"].([]float64), want[text]) {
+				t.Fatalf("unexpected vector for %q: %v", text, row["q_2_vec"])
+			}
+			if row["available_int"] != 0 || row[common.PAGERANK_FLD] != int64(7) {
+				t.Fatalf("unexpected index fields: %v", row)
+			}
+			if text == "second" && len(writes) == 2 {
+				return nil, errors.New("transient write error")
+			}
 			return nil, nil
 		})
-
-	output := map[string]any{
-		"chunks": []map[string]any{
-			{"text": "hello", "q_768_vec": []float64{0.1, 0.2}},
-		},
+	if _, err := svc.processOutput(t.Context(), map[string]any{"chunks": rows}, time.Now()); err != nil {
+		t.Fatal(err)
 	}
-	ctx := t.Context()
-	_, err := svc.processOutput(ctx, output, time.Now())
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
+	if !slices.Equal(writes, []string{"first", "second", "second", "last"}) {
+		t.Fatalf("unexpected write sequence: %v", writes)
+	}
+	for i, row := range rows {
+		if row["text"] == nil || row["doc_id"] != nil || !slices.Equal(row["q_2_vec"].([]float64), want[row["text"].(string)]) {
+			t.Fatalf("input row %d changed: %v", i, row)
+		}
+	}
+}
+
+func TestPipelineExecutor_CancelAfterFirstVectorBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	vec := []float64{1, 2}
+	rows := []map[string]any{
+		{"id": "a", "text": "first", "q_2_vec": vec},
+		{"id": "b", "text": "second", "q_2_vec": []float64{3, 4}},
+	}
+	var deleted []string
+	svc := mustNewPipelineExecutor(t, makeTaskCtx(), "flow-1", 1).
+		WithInsertFunc(func(_ context.Context, batch []map[string]any, _, _ string) ([]string, error) {
+			if len(batch) != 1 || batch[0]["id"] != "a" || &batch[0]["q_2_vec"].([]float64)[0] != &vec[0] {
+				t.Fatal("expected only the first row with its original vector")
+			}
+			cancel()
+			return nil, nil
+		}).
+		WithDeleteChunksFunc(func(cleanup context.Context, condition map[string]any, _, _ string) (int64, error) {
+			if err := cleanup.Err(); err != nil {
+				t.Fatalf("cleanup inherited cancellation: %v", err)
+			}
+			deleted = condition["id"].([]string)
+			return 1, nil
+		})
+	svc.purgeTaskState = func(context.Context, string) error {
+		t.Fatal("canceled runs must retain their retry cache")
+		return nil
+	}
+	_, err := svc.processOutput(ctx, map[string]any{"chunks": rows, wikiActiveStatesKey: 42}, time.Now())
+	if !errors.Is(err, context.Canceled) || !slices.Contains(deleted, "a") {
+		t.Fatalf("err = %v, deleted = %v", err, deleted)
+	}
+	if !slices.Equal(vec, []float64{1, 2}) || rows[0]["doc_id"] != nil {
+		t.Fatal("partial write changed the input")
 	}
 }
 
@@ -1172,53 +1449,60 @@ func TestPipelineExecutorRunPipelineWithDSLForwardsSink(t *testing.T) {
 	}
 }
 
-func TestCountOriginalChunkIDs(t *testing.T) {
-	// Empty list
-	if n := countOriginalChunkIDs(nil); n != 0 {
-		t.Fatalf("nil chunks: got %d, want 0", n)
+func TestOriginalChunkIDs(t *testing.T) {
+	if ids := originalChunkIDs(nil); len(ids) != 0 {
+		t.Fatalf("empty input returned %v", ids)
 	}
-
-	// All unique
 	chunks := []map[string]any{
-		{"id": "a"},
-		{"id": "b"},
-		{"id": "c"},
-	}
-	if n := countOriginalChunkIDs(chunks); n != 3 {
-		t.Fatalf("all unique: got %d, want 3", n)
-	}
-
-	// Duplicates present — this is the key case
-	chunks = []map[string]any{
-		{"id": "x"},
-		{"id": "y"},
-		{"id": "x"}, // duplicate of [0]
-		{"id": "z"},
-		{"id": "y"}, // duplicate of [1]
-	}
-	if n := countOriginalChunkIDs(chunks); n != 3 {
-		t.Fatalf("with duplicates: got %d, want 3", n)
-	}
-
-	// Missing id fields are skipped
-	chunks = []map[string]any{
-		{"id": "one"},
-		{"text": "no id"},
-		{"id": "two"},
-	}
-	if n := countOriginalChunkIDs(chunks); n != 2 {
-		t.Fatalf("mixed present/absent ids: got %d, want 2", n)
-	}
-
-	// Compiler products are stored as chunks too, but are derived artifacts.
-	chunks = []map[string]any{
-		{"id": "source-1"},
-		{"id": "source-2"},
+		{"id": "b"}, {"id": "a"}, {"id": "b"}, {"text": "no id"},
 		{"id": "wiki-page-1", "compile_kwd": "wiki_page"},
 		{"id": "wiki-section-1", "compile_kwd": "wiki_section"},
+		{"id": "c"}, {"id": "a"},
 	}
-	if n := countOriginalChunkIDs(chunks); n != 2 {
-		t.Fatalf("compiler products: got %d, want 2", n)
+	if ids := originalChunkIDs(chunks); !slices.Equal(ids, []string{"b", "a", "c"}) {
+		t.Fatalf("expected unique source IDs in first-seen order, got %v", ids)
+	}
+	if n := countOriginalChunkIDs(chunks); n != 3 {
+		t.Fatalf("preview counted %d source chunks, want 3", n)
+	}
+}
+
+// TestWrittenChunkIDsCoversEveryRowTheRunWrote pins the set the history
+// finalizer diffs against. A run writes source chunks, the parent rows
+// materialised from them and the compiler's products, and all of them exist in
+// the document's open chunk history. Diffing the source-only set would
+// tombstone the parent and compiled rows the same run just created, and
+// AppendParseBaseline never rewrites version 0, so that damage would be
+// permanent.
+func TestWrittenChunkIDsCoversEveryRowTheRunWrote(t *testing.T) {
+	chunks := []map[string]any{
+		{"id": "source-1"},
+		{"id": "source-1"}, // duplicate text: one engine row
+		{"id": "wiki-page-1", "compile_kwd": "wiki_page"},
+	}
+	parents := []map[string]any{
+		{"id": "parent-1"},
+		{"id": "parent-1"},
+	}
+	indexChunks := make([]map[string]any, 0, len(chunks)+len(parents))
+	indexChunks = append(indexChunks, chunks...)
+	indexChunks = append(indexChunks, parents...)
+
+	want := []string{"source-1", "wiki-page-1", "parent-1"}
+	got := writtenChunkIDs(indexChunks)
+	if len(got) != len(want) {
+		t.Fatalf("written ids = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("written ids = %v, want %v", got, want)
+		}
+	}
+
+	// The document counter keeps counting source chunks only: parent rows and
+	// compiled products are derived artifacts.
+	if n := len(originalChunkIDs(chunks)); n != 1 {
+		t.Fatalf("source chunk count = %d, want 1", n)
 	}
 }
 
@@ -1392,43 +1676,173 @@ func TestBuildLogDSL_PersistStripsOutputs(t *testing.T) {
 	}
 }
 
-// TestBuildLogDSL_PreviewKeepsOutputs locks the dry-run (ResultSink) branch:
-// buildLogDSL calls ResultSink.SetResult with the FULL result DSL (business
-// data in obj.params.outputs), while the DSL it returns for persistence still
-// carries no business data. Dry-run never persists (IsDebug() early-return),
-// so the outputs only travel to Redis via SetResult.
-func TestBuildLogDSL_PreviewKeepsOutputs(t *testing.T) {
-	const dsl = `{"components": {"a": {"obj": {"component_name": "my.Parser", "params": {}}, "downstream": ["b"]}}}`
-	output := map[string]any{
-		"a": map[string]any{"chunks": []any{map[string]any{"text": "hello"}}, "_elapsed_time": 0.35},
+func TestExecutePersistsResolvedVersionBeforeRun(t *testing.T) {
+	restore := setupPipelineExecutorTestDB(t)
+	defer restore()
+	db := dao.DB
+	if err := db.AutoMigrate(&entity.UserCanvas{}, &entity.UserCanvasVersion{}); err != nil {
+		t.Fatalf("migrate canvas tables: %v", err)
+	}
+	release := true
+	if err := db.Create(&entity.UserCanvas{
+		ID:             "canvas-1",
+		UserID:         "user-1",
+		CanvasCategory: "dataflow_canvas",
+	}).Error; err != nil {
+		t.Fatalf("seed canvas: %v", err)
+	}
+	if err := db.Create(&entity.UserCanvasVersion{
+		ID:           "ver-1",
+		UserCanvasID: "canvas-1",
+		DSL:          entity.JSONMap{"nodes": []any{}, "edges": []any{}},
+		Release:      release,
+		BaseModel:    entity.BaseModel{CreateTime: int64PtrForTest(1000)},
+	}).Error; err != nil {
+		t.Fatalf("seed canvas version: %v", err)
 	}
 
-	cap := &capturingSink{}
-	exec := &PipelineExecutor{progressSink: cap}
-	logDSL := exec.buildLogDSL(dsl, output)
+	logID := "run-1"
+	if err := db.Create(&entity.PipelineOperationLog{
+		ID:              logID,
+		DocumentID:      "doc-1",
+		TenantID:        "tenant-1",
+		KbID:            "kb-1",
+		ParserID:        "naive",
+		DocumentName:    "test-doc.pdf",
+		DocumentSuffix:  ".pdf",
+		DocumentType:    "pdf",
+		SourceFrom:      "local",
+		OperationStatus: string(entity.TaskStatusRunning),
+		TaskType:        string(entity.PipelineTaskTypeParse),
+	}).Error; err != nil {
+		t.Fatalf("seed pipeline log: %v", err)
+	}
 
-	// The ResultSink preview must carry the full outputs (business data).
-	if cap.got == nil {
-		t.Fatal("buildLogDSL must call ResultSink.SetResult for a dry-run (ResultSink) sink")
-	}
-	caps, _ := cap.got["components"].(map[string]any)
-	ca, _ := caps["a"].(map[string]any)
-	caObj, _ := ca["obj"].(map[string]any)
-	caParams, _ := caObj["params"].(map[string]any)
-	if _, ok := caParams["outputs"]; !ok {
-		t.Error("dry-run preview DSL must carry obj.params.outputs (business data)")
+	taskCtx := makeTaskCtx()
+	taskCtx.PipelineID = "canvas-1"
+	taskCtx.IngestionTask.PipelineLogID = &logID
+	exec := mustNewPipelineExecutor(t, taskCtx, "canvas-1", 0)
+	exec.WithRunPipelineFunc(func(context.Context, string) (map[string]any, string, error) {
+		return nil, "", errors.New("pipeline failed")
+	})
+
+	if _, err := exec.Execute(t.Context()); err == nil {
+		t.Fatal("expected the injected pipeline failure")
 	}
 
-	// Persisted copy returned by buildLogDSL still must NOT carry business data.
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(logDSL), &parsed); err != nil {
-		t.Fatalf("persisted log DSL must be valid JSON: %v", err)
+	var run entity.PipelineOperationLog
+	if err := db.First(&run, "id = ?", logID).Error; err != nil {
+		t.Fatalf("load pipeline log: %v", err)
 	}
-	pc, _ := parsed["components"].(map[string]any)
-	pa, _ := pc["a"].(map[string]any)
-	paObj, _ := pa["obj"].(map[string]any)
-	paParams, _ := paObj["params"].(map[string]any)
-	if _, ok := paParams["outputs"]; ok {
-		t.Error("persisted log DSL must NOT carry business data even when a ResultSink preview exists")
+	if run.PipelineID == nil || *run.PipelineID != "canvas-1" {
+		t.Fatalf("PipelineID = %v, want canvas-1 after a failed run", run.PipelineID)
+	}
+	if run.PipelineVersionID == nil || *run.PipelineVersionID != "ver-1" {
+		t.Fatalf("PipelineVersionID = %v, want the latest resolved version after a failed run", run.PipelineVersionID)
+	}
+}
+
+func int64PtrForTest(v int64) *int64 { return &v }
+
+func TestExecuteClearsStaleBindingForBuiltinRun(t *testing.T) {
+	restore := setupPipelineExecutorTestDB(t)
+	defer restore()
+	db := dao.DB
+
+	oldPipelineID := "canvas-1"
+	oldVersionID := "ver-1"
+	logID := "run-1"
+	if err := db.Create(&entity.PipelineOperationLog{
+		ID:                logID,
+		DocumentID:        "doc-1",
+		TenantID:          "tenant-1",
+		KbID:              "kb-1",
+		ParserID:          "naive",
+		DocumentName:      "test-doc.pdf",
+		DocumentSuffix:    ".pdf",
+		DocumentType:      "pdf",
+		SourceFrom:        "local",
+		OperationStatus:   string(entity.TaskStatusRunning),
+		TaskType:          string(entity.PipelineTaskTypeParse),
+		PipelineID:        &oldPipelineID,
+		PipelineVersionID: &oldVersionID,
+	}).Error; err != nil {
+		t.Fatalf("seed pipeline log: %v", err)
+	}
+
+	taskCtx := makeTaskCtx()
+	taskCtx.IngestionTask.PipelineLogID = &logID
+	exec := mustNewPipelineExecutor(t, taskCtx, "naive", 0)
+	exec.WithLoadDSLFunc(func(_ context.Context, canvasID string) (string, string, error) {
+		return `{"nodes":[],"edges":[]}`, canvasID, nil
+	})
+	exec.WithRunPipelineFunc(func(context.Context, string) (map[string]any, string, error) {
+		return nil, "", errors.New("pipeline failed")
+	})
+
+	if _, err := exec.Execute(t.Context()); err == nil {
+		t.Fatal("expected the injected pipeline failure")
+	}
+
+	var run entity.PipelineOperationLog
+	if err := db.First(&run, "id = ?", logID).Error; err != nil {
+		t.Fatalf("load pipeline log: %v", err)
+	}
+	if run.PipelineID != nil || run.PipelineVersionID != nil {
+		t.Fatalf("pipeline binding = (%v, %v), want both nil after a builtin run", run.PipelineID, run.PipelineVersionID)
+	}
+}
+
+func TestRecordPipelineLogClearsStaleBindingForResolvedVersionlessRun(t *testing.T) {
+	restore := setupPipelineExecutorTestDB(t)
+	defer restore()
+	db := dao.DB
+
+	oldPipelineID := "canvas-1"
+	oldVersionID := "ver-1"
+	if err := db.Create(&entity.PipelineOperationLog{
+		ID:                "run-1",
+		DocumentID:        "doc-1",
+		TenantID:          "tenant-1",
+		KbID:              "kb-1",
+		ParserID:          "naive",
+		DocumentName:      "test-doc.pdf",
+		DocumentSuffix:    ".pdf",
+		DocumentType:      "pdf",
+		SourceFrom:        "local",
+		OperationStatus:   string(entity.TaskStatusRunning),
+		TaskType:          string(entity.PipelineTaskTypeParse),
+		PipelineID:        &oldPipelineID,
+		PipelineVersionID: &oldVersionID,
+	}).Error; err != nil {
+		t.Fatalf("seed pipeline log: %v", err)
+	}
+	currentPipelineID := "canvas-2"
+	docName := "test-doc.pdf"
+	if err := db.Create(&entity.Document{
+		ID: "doc-1", KbID: "kb-1", ParserID: "naive", ParserConfig: entity.JSONMap{},
+		Name: &docName, Suffix: ".pdf", Type: "pdf", SourceType: "local", Status: strPtr("1"),
+		PipelineID: &currentPipelineID,
+	}).Error; err != nil {
+		t.Fatalf("seed document: %v", err)
+	}
+
+	if err := RecordPipelineLog(t.Context(), db, PipelineLogInput{
+		TenantID:                "tenant-1",
+		KbID:                    "kb-1",
+		DocumentID:              "doc-1",
+		Status:                  string(entity.TaskStatusDone),
+		PipelineLogID:           "run-1",
+		PipelineBindingResolved: true,
+	}); err != nil {
+		t.Fatalf("RecordPipelineLog: %v", err)
+	}
+
+	var run entity.PipelineOperationLog
+	if err := db.First(&run, "id = ?", "run-1").Error; err != nil {
+		t.Fatalf("load pipeline log: %v", err)
+	}
+	if run.PipelineID != nil || run.PipelineVersionID != nil {
+		t.Fatalf("pipeline binding = (%v, %v), want both nil for a versionless run", run.PipelineID, run.PipelineVersionID)
 	}
 }

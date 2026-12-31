@@ -1,20 +1,23 @@
-// Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
 //
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
 
 package chunker
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -36,6 +39,61 @@ func makeTable(dataRows int) *entity.TableData {
 		grid = append(grid, []entity.TableCell{{Text: "person"}, {Text: "30"}})
 	}
 	return &entity.TableData{Grid: grid, HeaderRows: 1}
+}
+
+// parseSplitTable parses HTML table markup for split tests.
+func parseSplitTable(t *testing.T, markup string) *entity.TableData {
+	t.Helper()
+	table, err := tableutil.ParseTableHTML(markup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return table
+}
+
+// rowScopedTableRows builds table markup whose data rows start with row-scoped
+// <th> labels, appending any extra rows provided by the caller.
+func rowScopedTableRows(extraRows ...string) string {
+	rows := []string{
+		`<tr><th scope="row">North</th><td>10</td></tr>`,
+		`<tr><th scope="row">South</th><td>20</td></tr>`,
+	}
+	rows = append(rows, extraRows...)
+	return "<table>\n\t\t" + strings.Join(rows, "\n\t\t") + "\n\t</table>"
+}
+
+// assertDataRowsOnce checks every expected data row survives exactly once
+// across split parts, skipping the repeated header rows in each part.
+func assertDataRowsOnce(t *testing.T, parts []entity.TableData, skipRows int, wantRows ...string) {
+	t.Helper()
+	seen := map[string]int{}
+	for _, part := range parts {
+		for _, row := range part.CellTexts()[skipRows:] {
+			seen[strings.Join(row, "|")]++
+		}
+	}
+	for _, want := range wantRows {
+		if seen[want] != 1 {
+			t.Errorf("data row %q appears %d times, want exactly 1", want, seen[want])
+		}
+	}
+}
+
+// splitHTMLTableDataOnce splits table at the standard test budget, asserts the
+// header-row count and at-least-two parts, and checks the data rows survive.
+func splitHTMLTableDataOnce(t *testing.T, table *entity.TableData, wantHeaderRows int, wantRows ...string) {
+	t.Helper()
+	parts, ranges, headerRows := splitLargeTable(table, 45, charTokens, "")
+	if headerRows != wantHeaderRows {
+		t.Fatalf("headerRows = %d, want %d", headerRows, wantHeaderRows)
+	}
+	if len(parts) < 2 {
+		t.Fatalf("parts = %d, want at least 2", len(parts))
+	}
+	assertDataRowsOnce(t, parts, headerRows, wantRows...)
+	if len(ranges) != len(parts) {
+		t.Errorf("ranges = %v, parts = %d", ranges, len(parts))
+	}
 }
 
 func TestSplitLargeTableFitsWhole(t *testing.T) {
@@ -226,6 +284,48 @@ func TestSplitLargeTableHeaderRowSpanClippedPerPart(t *testing.T) {
 	}
 }
 
+// TestSplitLargeTableHeaderSpanSurvivesJSON pins the wire contract the table
+// splitter needs: OriginRow/OriginCol must survive the parser payload's JSON
+// round-trip so a header span can be clamped against the rows a part owns.
+func TestSplitLargeTableHeaderSpanSurvivesJSON(t *testing.T) {
+	td, err := tableutil.ParseTableHTML(`<table>
+<tr><th rowspan="3">A</th><th>x</th></tr>
+<tr><td>y</td></tr>
+<tr><td>z</td></tr>
+<tr><td>p</td><td>q</td></tr>
+<tr><td>r</td><td>s</td></tr>
+</table>`)
+	if err != nil || td == nil {
+		t.Fatalf("parse: %v", err)
+	}
+	blob, err := json.Marshal(td)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var decoded entity.TableData
+	if err := json.Unmarshal(blob, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := decoded.Grid[2][0]; !got.Covered || got.OriginRow != 0 || got.OriginCol != 0 {
+		t.Fatalf("header span origin lost in JSON: %+v", got)
+	}
+	headerCost := charTokens(tableutil.RenderTableHTML(&entity.TableData{Grid: decoded.Grid[:1], HeaderRows: 1}))
+	budget := charTokens(tableutil.RenderTableHTML(&entity.TableData{Grid: decoded.Grid[:3], HeaderRows: 1})) - headerCost
+	parts, ranges, headerRows := splitLargeTable(&decoded, budget, charTokens, "")
+	if headerRows != 1 || len(parts) < 2 || ranges[0] != [2]int{0, 2} {
+		t.Fatalf("parts=%d ranges=%v headerRows=%d", len(parts), ranges, headerRows)
+	}
+	for i := range parts {
+		assertPartGridContract(t, &parts[i], i)
+	}
+	if got := parts[0].Grid[0][0].RowSpan; got != 3 {
+		t.Fatalf("part 0 A RowSpan = %d, want 3", got)
+	}
+	if got := parts[1].Grid[0][0].RowSpan; got != 1 {
+		t.Fatalf("part 1 A RowSpan = %d, want 1", got)
+	}
+}
+
 // A cut must never fall inside a data row's rowspan: the origin and every
 // row it covers belong to the same part. Otherwise the first part's origin
 // claims rows outside the part and the next part starts with a Covered slot
@@ -377,4 +477,74 @@ func TestSplitLargeTableWarnsWhenHeaderExceedsBudget(t *testing.T) {
 			t.Fatalf("want no warning, got %d (logs=%v)", n, logs.All())
 		}
 	})
+}
+
+// TestSplitLargeHTMLTableKeepsScopedRowHeadersWithTheirData checks that only column headers repeat.
+func TestSplitLargeHTMLTableKeepsScopedRowHeadersWithTheirData(t *testing.T) {
+	table := parseSplitTable(t, `<table>
+		<tr><th scope="col">Region</th><th scope="col">Orders</th></tr>
+		<tr><th scope="row">North</th><td>10</td></tr>
+		<tr><th scope="rowgroup">South</th><td>20</td></tr>
+	</table>`)
+	parts, _, headerRows := splitLargeTable(table, 45, charTokens, "")
+	if headerRows != 1 || len(parts) != 2 {
+		t.Fatalf("split produced %d parts and %d header rows, want 2 parts and 1 header row (parsed header count: %d)", len(parts), headerRows, table.HeaderRows)
+	}
+	for i, want := range [][][]string{
+		{{"Region", "Orders"}, {"North", "10"}},
+		{{"Region", "Orders"}, {"South", "20"}},
+	} {
+		if got := parts[i].CellTexts(); !reflect.DeepEqual(got, want) {
+			t.Errorf("part %d = %v, want %v", i, got, want)
+		}
+	}
+}
+
+// TestSplitLargeHTMLTableWithOnlyRowHeaders verifies that no data row is repeated.
+func TestSplitLargeHTMLTableWithOnlyRowHeaders(t *testing.T) {
+	table := parseSplitTable(t, rowScopedTableRows())
+	parts, ranges, headerRows := splitLargeTable(table, 45, charTokens, "")
+	if headerRows != 0 || len(parts) != 2 {
+		t.Fatalf("got %d parts and %d header rows, want 2 parts and 0 header rows", len(parts), headerRows)
+	}
+	if want := [][2]int{{0, 1}, {1, 2}}; !reflect.DeepEqual(ranges, want) {
+		t.Errorf("data ranges = %v, want %v", ranges, want)
+	}
+	for i, want := range [][][]string{{{"North", "10"}}, {{"South", "20"}}} {
+		if got := parts[i].CellTexts(); !reflect.DeepEqual(got, want) {
+			t.Errorf("part %d = %v, want %v", i, got, want)
+		}
+	}
+}
+
+// TestSplitLargeHTMLTableRowgroupLabelIsDataRow covers the case where a
+// rowgroup <th> labels several following rows. The label is row-scoped, so it
+// stays a data row (not a repeated column header) and appears exactly once
+// after splitting. Propagating the rowgroup label into later split parts is
+// not implemented; see ParseTableHTML's documented limitation.
+func TestSplitLargeHTMLTableRowgroupLabelIsDataRow(t *testing.T) {
+	table := parseSplitTable(t, `<table>
+		<tr><th scope="col">Region</th><th scope="col">Orders</th></tr>
+		<tr><th scope="rowgroup">South</th><td>10</td></tr>
+		<tr><td>East</td><td>20</td></tr>
+		<tr><td>West</td><td>30</td></tr>
+	</table>`)
+	if table.HeaderRows != 1 {
+		t.Fatalf("HeaderRows = %d, want 1 (only the col-header row)", table.HeaderRows)
+	}
+	// Every data row must survive exactly once, including the row that carries
+	// the rowgroup label. Only the column header may be repeated.
+	splitHTMLTableDataOnce(t, table, 1, "South|10", "East|20", "West|30")
+}
+
+// TestSplitLargeHTMLTableAllRowScopedHeadersAreData covers the case CodeRabbit
+// flagged: every row starts with <th scope="row">. Those are row labels, not a
+// column header, so the one-row fallback must not turn the first data row into
+// a repeated header when the table is split.
+func TestSplitLargeHTMLTableAllRowScopedHeadersAreData(t *testing.T) {
+	table := parseSplitTable(t, rowScopedTableRows(`<tr><th scope="row">East</th><td>30</td></tr>`))
+	if table.HeaderRows != 0 {
+		t.Fatalf("HeaderRows = %d, want 0: a row-scoped th labels its row, not a column", table.HeaderRows)
+	}
+	splitHTMLTableDataOnce(t, table, 0, "North|10", "South|20", "East|30")
 }

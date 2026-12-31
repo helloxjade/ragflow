@@ -1,16 +1,18 @@
-// Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
 //
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
 
 package tableutil
 
@@ -31,6 +33,13 @@ func mustParse(t *testing.T, html string) *entity.TableData {
 	return td
 }
 
+// tableWithColumnHeader wraps a column-header cell row with a row-scoped data
+// row so tests can vary only the header markup.
+func tableWithColumnHeader(headerCells string) string {
+	return `<table><tr>` + headerCells + `</tr>` +
+		`<tr><th scope="row">A</th><td>1</td></tr></table>`
+}
+
 func TestParseTableHTMLHappyPath(t *testing.T) {
 	html := `<table><tr><th>Name</th><th>Age</th></tr>` +
 		`<tr><td>Alice</td><td>30</td></tr>` +
@@ -43,6 +52,69 @@ func TestParseTableHTMLHappyPath(t *testing.T) {
 		{"Name", "Age"},
 		{"Alice", "30"},
 		{"Bob", "25"},
+	}
+	assertRowsEqual(t, td.CellTexts(), want)
+}
+
+// HTML 4 required <tfoot> before <tbody>, and a browser still draws it
+// below the body, so its rows read last; a footer of <th> cells is not part
+// of the header either.
+func TestParseTableHTMLFooterRowsComeLast(t *testing.T) {
+	html := `<table><thead><tr><th>Item</th><th>Qty</th></tr></thead>` +
+		`<tfoot><tr><th>Total</th><th>3</th></tr></tfoot>` +
+		`<tbody><tr><td>pen</td><td>1</td></tr><tr><td>ink</td><td>2</td></tr></tbody></table>`
+	td := mustParse(t, html)
+	if td.HeaderRows != 1 {
+		t.Fatalf("HeaderRows = %d, want 1", td.HeaderRows)
+	}
+	want := [][]string{
+		{"Item", "Qty"},
+		{"pen", "1"},
+		{"ink", "2"},
+		{"Total", "3"},
+	}
+	assertRowsEqual(t, td.CellTexts(), want)
+}
+
+// A mixed first row (a row-scoped <th> beside a column-header <th>) is still a
+// column header, so RowScopedFirstRow must stay false and stitching can trim it
+// when it repeats.
+func TestParseTableHTMLMixedScopeFirstRowIsColumnHeader(t *testing.T) {
+	html := `<table><tr><th scope="row">Metric</th><th scope="col">Value</th></tr>` +
+		`<tr><td>Rows</td><td>42</td></tr></table>`
+	td := mustParse(t, html)
+	if td.HeaderRows != 1 || td.RowScopedFirstRow {
+		t.Fatalf("headerRows=%d rowScopedFirstRow=%v, want 1/false", td.HeaderRows, td.RowScopedFirstRow)
+	}
+	assertRowsEqual(t, td.CellTexts(), [][]string{{"Metric", "Value"}, {"Rows", "42"}})
+}
+
+// A footer-only table whose rows carry row-scoped <th> must keep HeaderRows == 0
+// so splitting does not repeat its first footer row as a column header.
+func TestParseTableHTMLFooterOnlyRowHeadersAreData(t *testing.T) {
+	html := `<table><tfoot>` +
+		`<tr><th scope="row">Total</th><td>1</td></tr>` +
+		`<tr><th scope="row">Tax</th><td>2</td></tr>` +
+		`<tr><th scope="row">Net</th><td>3</td></tr>` +
+		`</tfoot></table>`
+	td := mustParse(t, html)
+	if td.HeaderRows != 0 || !td.RowScopedFirstRow {
+		t.Fatalf("headerRows=%d rowScopedFirstRow=%v, want 0/true", td.HeaderRows, td.RowScopedFirstRow)
+	}
+	assertRowsEqual(t, td.CellTexts(), [][]string{
+		{"Total", "1"}, {"Tax", "2"}, {"Net", "3"},
+	})
+}
+
+func TestParseTableHTMLFooterRowsStayWithTheirTable(t *testing.T) {
+	html := `<table><tfoot><tr><td>Total</td><td>1</td></tr></tfoot>` +
+		`<tbody><tr><td>A</td><td>1</td></tr></tbody></table>` +
+		`<table><tr><td>B</td><td>2</td></tr></table>`
+	td := mustParse(t, html)
+	want := [][]string{
+		{"A", "1"},
+		{"Total", "1"},
+		{"B", "2"},
 	}
 	assertRowsEqual(t, td.CellTexts(), want)
 }
@@ -62,6 +134,69 @@ func TestParseTableHTMLNoThTreatsFirstRowAsHeader(t *testing.T) {
 	td := mustParse(t, html)
 	if td.HeaderRows != 1 {
 		t.Fatalf("HeaderRows = %d, want 1 (no <th> => first row is header)", td.HeaderRows)
+	}
+}
+
+// TestParseTableHTMLFirstRowFallbackIsScopedToFirstRow pins the fallback
+// decision to the first row's own cells: a row-scoped <th> in a later data
+// row, a <tfoot> row, or another table in the same fragment must not suppress
+// the first-row column header.
+func TestParseTableHTMLFirstRowFallbackIsScopedToFirstRow(t *testing.T) {
+	cases := []struct {
+		name string
+		html string
+		want int
+	}{
+		{
+			name: "row header in a later data row",
+			html: `<table><tr><td>Name</td><td>Value</td></tr>` +
+				`<tr><th scope="row">A</th><td>1</td></tr></table>`,
+			want: 1,
+		},
+		{
+			name: "row header in tfoot",
+			html: `<table><tr><td>Name</td><td>Value</td></tr>` +
+				`<tr><td>A</td><td>1</td></tr>` +
+				`<tfoot><tr><th scope="row">Total</th><td>1</td></tr></tfoot></table>`,
+			want: 1,
+		},
+		{
+			name: "two tables, second has a row header",
+			html: `<table><tr><td>Name</td><td>Value</td></tr>` +
+				`<tr><td>A</td><td>1</td></tr></table>` +
+				`<table><tr><th scope="row">B</th><td>2</td></tr></table>`,
+			want: 1,
+		},
+		{
+			name: "first row itself is row-scoped",
+			html: `<table><tr><th scope="row">A</th><td>1</td></tr>` +
+				`<tr><th scope="row">B</th><td>2</td></tr></table>`,
+			want: 0,
+		},
+		{
+			name: "row scope with mixed case and whitespace",
+			html: `<table><tr><th scope="  RoW ">A</th><td>1</td></tr>` +
+				`<tr><td>B</td><td>2</td></tr></table>`,
+			want: 0,
+		},
+		{
+			name: "scope=col marks a column header",
+			html: tableWithColumnHeader(`<th scope="col">Name</th><th scope="col">Value</th>`),
+			want: 1,
+		},
+		{
+			name: "unscoped th marks a column header",
+			html: tableWithColumnHeader(`<th>Name</th><th>Value</th>`),
+			want: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			td := mustParse(t, tc.html)
+			if td.HeaderRows != tc.want {
+				t.Fatalf("HeaderRows = %d, want %d", td.HeaderRows, tc.want)
+			}
+		})
 	}
 }
 
@@ -127,6 +262,19 @@ func TestParseTableHTMLBareTrWrapped(t *testing.T) {
 	html := `<tr><td>a</td><td>b</td></tr>`
 	td := mustParse(t, html)
 	assertRowsEqual(t, td.CellTexts(), [][]string{{"a", "b"}})
+}
+
+func TestParseTableHTMLBareRowWithNestedTable(t *testing.T) {
+	const row = `<tr><td>outer<table><tr><td>inner</td></tr></table></td><td>next</td></tr>`
+	for _, prefix := range []string{
+		"",
+		"<!-- <table> -->",
+		"<template><table></table></template>",
+		"<svg><template/></svg>",
+	} {
+		td := mustParse(t, prefix+row)
+		assertRowsEqual(t, td.CellTexts(), [][]string{{"outerinner", "next"}})
+	}
 }
 
 // A huge colspan on one row drives the grid width up, but each row's backing

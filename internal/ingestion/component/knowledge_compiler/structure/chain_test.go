@@ -1,3 +1,19 @@
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
 package structure
 
 import (
@@ -6,6 +22,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"ragflow/internal/ingestion/component/knowledge_compiler/common"
 )
@@ -102,7 +119,7 @@ func TestValidateAndCorrectChainFanOut(t *testing.T) {
 	}
 	chat := &keepFirstChainChat{}
 	deps := common.Deps{Chat: chat, Embed: hashEmbedder{dim: 8}}
-	out := validateAndCorrectChain(context.Background(), deps, "llm1", rows, map[string]string{"c1": "Alpha links Beta and Gamma"}, Type("timeline"))
+	out := validateAndCorrectChain(context.Background(), deps, "llm1", rows, map[string]string{"c1": "Alpha links Beta and Gamma"}, TypeList)
 
 	var sawAB, sawAG bool
 	for _, row := range out {
@@ -140,72 +157,41 @@ func TestValidateAndCorrectChainFailOpen(t *testing.T) {
 	}
 }
 
-func TestDropIsolatedTimelineEntities(t *testing.T) {
-	rows := []common.Product{
-		entRow("e-a", "Alpha"), entRow("e-b", "Beta"), entRow("e-o", "Orphan"),
-		relRow("r-ab", "Alpha", "Beta"),
-	}
-	out := dropIsolatedTimelineEntities(rows)
-	if len(out) != 3 {
-		t.Fatalf("expected 3 survivors (2 entities + 1 relation), got %d", len(out))
-	}
-	for _, row := range out {
-		if row.ID == "e-o" {
-			t.Fatalf("orphan timeline entity must be dropped")
-		}
-	}
-}
-
-// TestStructureRunTimelineKind exercises the full timeline pipeline end to
-// end: extraction → LLM dedup → chain correction (fan-out dropped) →
-// orphan-entity cleanup (the dropped relation's target becomes isolated).
-func TestStructureRunTimelineKind(t *testing.T) {
-	deps := common.Deps{Chat: &graphChat{}, Embed: hashEmbedder{dim: 16}, TenantID: "t1", DatasetID: "d1"}
-	param := testParam()
-	inputs := common.Inputs{
-		DocID: "doc1",
-		Chunks: []common.Chunk{
-			{ID: "c1", Text: "Alpha is a Beta."},
-			{ID: "c2", Text: "Alpha also links Gamma."},
-		},
-		VariantSpecific: map[string]any{"parser_config": map[string]any{
-			"kind": "timeline",
-			"entity": map[string]any{"fields": []any{
-				map[string]any{"type": "letter", "description": "a single letter entity"},
-			}},
-			"relation": map[string]any{"fields": []any{
-				map[string]any{"type": "linked", "description": "a link between letters"},
-			}},
-		}},
-	}
-	out, err := Run(context.Background(), deps, param, inputs)
-	if err != nil {
-		t.Fatalf("Run timeline: %v", err)
-	}
-	var entities, relations int
-	for _, p := range out.Products {
-		switch p.Meta["kind"] {
-		case "entity":
-			entities++
-			if p.Meta["name"] == "Gamma" {
-				t.Errorf("Gamma must be dropped: its only relation was corrected away, leaving it isolated")
-			}
-		case "relation":
-			relations++
-			if p.Meta["to"] == "Gamma" {
-				t.Errorf("fan-out relation Alpha→Gamma must be dropped by chain correction")
-			}
-		}
-	}
-	if entities != 2 || relations != 1 {
-		t.Fatalf("timeline survivors = %d entities + %d relations, want 2+1 (Alpha, Beta, Alpha→Beta)", entities, relations)
-	}
-}
-
 func rowIDs(rows []common.Product) []string {
 	var out []string
 	for _, r := range rows {
 		out = append(out, r.ID)
 	}
 	return out
+}
+
+// The correction prompt carries each source chunk capped at
+// chainCorrectionMaxChunkChars. The cap counts characters and must fall on a
+// character boundary: a byte cut through a multi-byte character puts invalid
+// UTF-8 into the prompt.
+func TestChainGatherChunkTextCapsOnCharacterBoundary(t *testing.T) {
+	rows := []common.Product{{Meta: map[string]any{"source_chunk_ids": []string{"cjk", "ascii", "short"}}}}
+	// "x" plus 3-byte characters puts byte 8196 inside a character.
+	long := "x" + strings.Repeat("数", chainCorrectionMaxChunkChars+100)
+	short := strings.Repeat("数", 3000) // 9000 bytes, under the character cap
+	got := chainGatherChunkText(rows, map[string]string{
+		"cjk":   long,
+		"ascii": strings.Repeat("a", chainCorrectionMaxChunkChars+100),
+		"short": short,
+	})
+	if len(got) != 3 {
+		t.Fatalf("gathered %d chunks, want 3", len(got))
+	}
+	if !utf8.ValidString(got[0][1]) {
+		t.Fatalf("capped chunk is not valid UTF-8: ends in %q", got[0][1][len(got[0][1])-4:])
+	}
+	if n := utf8.RuneCountInString(got[0][1]); n != chainCorrectionMaxChunkChars {
+		t.Fatalf("capped chunk has %d characters, want %d", n, chainCorrectionMaxChunkChars)
+	}
+	if n := len(got[1][1]); n != chainCorrectionMaxChunkChars {
+		t.Fatalf("capped ASCII chunk has %d characters, want %d", n, chainCorrectionMaxChunkChars)
+	}
+	if got[2][1] != short {
+		t.Fatalf("a %d-character chunk was shortened to %d characters", utf8.RuneCountInString(short), utf8.RuneCountInString(got[2][1]))
+	}
 }

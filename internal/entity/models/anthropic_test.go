@@ -1,13 +1,31 @@
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
 package models
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"ragflow/internal/common"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newAnthropicServer(t *testing.T, expectedPath string, handler func(t *testing.T, body map[string]interface{}, w http.ResponseWriter)) *httptest.Server {
@@ -60,14 +78,60 @@ func TestAnthropicName(t *testing.T) {
 	}
 }
 
+func TestAnthropicToolOptionalFields(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		function map[string]any
+		want     string
+		wantErr  bool
+	}{
+		{"omitted parameters and description", map[string]any{"name": "clock"}, `{"input_schema":{"properties":{},"type":"object"},"name":"clock"}`, false},
+		{"string description", map[string]any{"name": "clock", "parameters": map[string]any{"type": "object"}, "description": "Read clock"}, `{"description":"Read clock","input_schema":{"type":"object"},"name":"clock"}`, false},
+		{"non-string description", map[string]any{"name": "clock", "parameters": map[string]any{"type": "object"}, "description": 42}, `{"input_schema":{"type":"object"},"name":"clock"}`, false},
+		{"null description", map[string]any{"name": "clock", "parameters": map[string]any{"type": "object"}, "description": nil}, `{"input_schema":{"type":"object"},"name":"clock"}`, false},
+		{"null parameters", map[string]any{"name": "clock", "parameters": nil}, "", true},
+		{"typed nil map parameters", map[string]any{"name": "clock", "parameters": (map[string]any)(nil)}, "", true},
+		{"non-object parameters", map[string]any{"name": "clock", "parameters": "invalid"}, "", true},
+		{"struct parameters", map[string]any{"name": "clock", "parameters": struct {
+			Type string `json:"type"`
+		}{Type: "object"}}, `{"input_schema":{"type":"object"},"name":"clock"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := make(map[string]any)
+			err := applyAnthropicChatConfig(body, "claude-sonnet-4-5-20250929", &ChatConfig{Tools: []any{map[string]any{"type": "function", "function": tc.function}}}, 0)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected invalid parameters to be rejected")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			tools, ok := body["tools"].([]map[string]any)
+			if !ok || len(tools) != 1 {
+				t.Fatalf("tools = %#v, want one tool", body["tools"])
+			}
+			got, err := json.Marshal(tools[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("tool = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAnthropicChatHappyPath(t *testing.T) {
 	withSSRFBypass(t)
+	withAnthropicCatalog(t)
 	srv := newAnthropicServer(t, "/v1/messages", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
 		if body["model"] != "claude-sonnet-4-5-20250929" {
 			t.Errorf("model=%v", body["model"])
 		}
-		if body["max_tokens"] != float64(1024) {
-			t.Errorf("max_tokens=%v want 1024", body["max_tokens"])
+		if body["max_tokens"] != float64(anthropicNonStreamingMaxTokens) {
+			t.Errorf("max_tokens=%v want %d", body["max_tokens"], anthropicNonStreamingMaxTokens)
 		}
 		msgs, ok := body["messages"].([]interface{})
 		if !ok || len(msgs) != 1 {
@@ -170,7 +234,7 @@ func TestAnthropicChatMapsSystemConfigAndImages(t *testing.T) {
 	stop := []string{"END"}
 	_, err := newAnthropicForTest(srv.URL).ChatWithMessages(
 		ctx,
-		"claude-opus-4-5-20251101",
+		"claude-sonnet-4-20250514", // Claude 4.0 still accepts temperature and top_p together.
 		[]Message{
 			{Role: "system", Content: "be concise"},
 			{Role: "user", Content: []interface{}{
@@ -252,7 +316,7 @@ func TestAnthropicChatValidationErrors(t *testing.T) {
 	if _, err := m.ChatWithMessages(ctx, "claude", nil, &APIConfig{ApiKey: &apiKey}, nil, nil); err == nil || !strings.Contains(err.Error(), "messages is empty") {
 		t.Errorf("empty messages: got %v", err)
 	}
-	if _, err := m.ChatWithMessages(ctx, "claude", []Message{{Role: "tool", Content: "x"}}, &APIConfig{ApiKey: &apiKey}, nil, nil); err == nil || !strings.Contains(err.Error(), "unsupported message role") {
+	if _, err := m.ChatWithMessages(ctx, "claude", []Message{{Role: "developer", Content: "x"}}, &APIConfig{ApiKey: &apiKey}, nil, nil); err == nil || !strings.Contains(err.Error(), "unsupported message role") {
 		t.Errorf("bad role: got %v", err)
 	}
 	if _, err := m.ChatWithMessages(ctx, "claude", []Message{{Role: "user", Content: []interface{}{map[string]interface{}{"type": "video_url"}}}}, &APIConfig{ApiKey: &apiKey}, nil, nil); err == nil || !strings.Contains(err.Error(), "unsupported content block type") {
@@ -292,8 +356,8 @@ func TestAnthropicChatRejectsMalformedResponse(t *testing.T) {
 
 	apiKey := "test-key"
 	_, err := newAnthropicForTest(srv.URL).ChatWithMessages(ctx, "claude", []Message{{Role: "user", Content: "x"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "no text content") {
-		t.Errorf("expected no-text error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "invalid tool_use") {
+		t.Errorf("expected invalid tool_use error, got %v", err)
 	}
 }
 
@@ -367,6 +431,113 @@ func TestAnthropicChatStreamlyWithSenderHappyPath(t *testing.T) {
 	}
 	if modelUsage.TotalTokens != 7 {
 		t.Errorf("TotalTokens=%d, want 7", modelUsage.TotalTokens)
+	}
+}
+
+func TestAnthropicStreamToolCalls(t *testing.T) {
+	withSSRFBypass(t)
+	for _, tc := range []struct {
+		name   string
+		events []string
+		want   []map[string]interface{}
+	}{
+		{
+			name: "fragmented arguments and multiple tools",
+			events: []string{
+				`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"weather","input":{}}}`,
+				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"San "}}`,
+				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"Francisco\",\"days\":2}"}}`,
+				`{"type":"content_block_stop","index":1}`,
+				`{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_2","name":"clock","input":{}}}`,
+				`{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"zone\":\"UTC\"}"}}`,
+				`{"type":"content_block_stop","index":2}`,
+			},
+			want: []map[string]interface{}{
+				{"id": "call_1", "type": "function", "function": map[string]interface{}{"name": "weather", "arguments": `{"city":"San Francisco","days":2}`}},
+				{"id": "call_2", "type": "function", "function": map[string]interface{}{"name": "clock", "arguments": `{"zone":"UTC"}`}},
+			},
+		},
+		{
+			name: "empty arguments",
+			events: []string{
+				`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"clock","input":{}}}`,
+				`{"type":"content_block_stop","index":1}`,
+			},
+			want: []map[string]interface{}{
+				{"id": "call_1", "type": "function", "function": map[string]interface{}{"name": "clock", "arguments": `{}`}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newAnthropicServer(t, "/v1/messages", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, event := range append(tc.events, `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`, `{"type":"message_stop"}`) {
+					_, _ = io.WriteString(w, "data: "+event+"\n\n")
+				}
+			})
+			defer srv.Close()
+			apiKey := "test-key"
+			config := &ChatConfig{}
+			sawDone := false
+			err := newAnthropicForTest(srv.URL).ChatStreamlyWithSender(t.Context(), "claude", []Message{{Role: "user", Content: "use tools"}}, &APIConfig{ApiKey: &apiKey}, config, nil, func(text, _ *string) error {
+				if text != nil && *text == "[DONE]" {
+					sawDone = true
+					if config.ToolCallsResult == nil {
+						t.Error("tool calls missing when stream completes")
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sawDone || config.ToolCallsResult == nil {
+				t.Fatal("stream did not complete with tool calls")
+			}
+			got, _ := json.Marshal(*config.ToolCallsResult)
+			want, _ := json.Marshal(tc.want)
+			if string(got) != string(want) {
+				t.Errorf("tool calls = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestAnthropicStreamRejectsInvalidToolInput(t *testing.T) {
+	withSSRFBypass(t)
+	for _, tc := range []struct {
+		name    string
+		partial string
+		stop    bool
+	}{
+		{"malformed JSON", `{`, true},
+		{"non-object JSON", `[]`, true},
+		{"null JSON", `null`, true},
+		{"unfinished tool block", `{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newAnthropicServer(t, "/v1/messages", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: "+`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"weather","input":{}}}`+"\n\n")
+				fragment, _ := json.Marshal(map[string]interface{}{"type": "content_block_delta", "index": 0, "delta": map[string]interface{}{"type": "input_json_delta", "partial_json": tc.partial}})
+				_, _ = io.WriteString(w, "data: "+string(fragment)+"\n\n")
+				if tc.stop {
+					_, _ = io.WriteString(w, "data: "+`{"type":"content_block_stop","index":0}`+"\n\n")
+				}
+				_, _ = io.WriteString(w, "data: "+`{"type":"message_stop"}`+"\n\n")
+			})
+			defer srv.Close()
+			apiKey := "test-key"
+			config := &ChatConfig{}
+			sawDone := false
+			err := newAnthropicForTest(srv.URL).ChatStreamlyWithSender(t.Context(), "claude", []Message{{Role: "user", Content: "use tools"}}, &APIConfig{ApiKey: &apiKey}, config, nil, func(text, _ *string) error {
+				sawDone = text != nil && *text == "[DONE]"
+				return nil
+			})
+			if err == nil || sawDone || config.ToolCallsResult != nil {
+				t.Fatalf("invalid tool input: err=%v, done=%v, calls=%v", err, sawDone, config.ToolCallsResult)
+			}
+		})
 	}
 }
 
@@ -450,6 +621,75 @@ func TestAnthropicListModelsAndCheckConnection(t *testing.T) {
 	}
 }
 
+func TestAnthropicListModelsFollowsPagination(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
+	var afterIDs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			return
+		}
+		if got := r.URL.Query().Get("limit"); got != "1000" {
+			t.Errorf("expected limit=1000, got %q", got)
+		}
+		afterID := r.URL.Query().Get("after_id")
+		afterIDs = append(afterIDs, afterID)
+		switch afterID {
+		case "":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"data":     []map[string]interface{}{{"id": "claude-a"}, {"id": "claude-b"}},
+				"has_more": true,
+				"last_id":  "claude-b",
+			})
+		case "claude-b":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"data":     []map[string]interface{}{{"id": "claude-c"}},
+				"has_more": false,
+				"last_id":  "claude-c",
+			})
+		default:
+			t.Errorf("unexpected after_id %q", afterID)
+		}
+	}))
+	defer srv.Close()
+
+	apiKey := "test-key"
+	models, err := newAnthropicForTest(srv.URL).ListModels(ctx, &APIConfig{ApiKey: &apiKey})
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if got := joinModelNames(models, ","); got != "claude-a,claude-b,claude-c" {
+		t.Errorf("models=%s", got)
+	}
+	if strings.Join(afterIDs, "|") != "|claude-b" {
+		t.Errorf("after_id sequence=%v", afterIDs)
+	}
+}
+
+func TestAnthropicListModelsStopsOnEndlessCursors(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"data":     []map[string]interface{}{{"id": fmt.Sprintf("claude-%d", requests)}},
+			"has_more": true,
+			"last_id":  fmt.Sprintf("claude-%d", requests),
+		})
+	}))
+	defer srv.Close()
+
+	apiKey := "test-key"
+	if _, err := newAnthropicForTest(srv.URL).ListModels(ctx, &APIConfig{ApiKey: &apiKey}); err == nil {
+		t.Fatal("expected an error when pagination never ends")
+	}
+	if requests != anthropicModelsMaxPages {
+		t.Errorf("requests=%d, want %d", requests, anthropicModelsMaxPages)
+	}
+}
+
 func TestAnthropicListModelsRejectsProviderError(t *testing.T) {
 	withSSRFBypass(t)
 	ctx := t.Context()
@@ -473,6 +713,339 @@ func TestAnthropicFactoryRegistration(t *testing.T) {
 	}
 	if _, ok := driver.(*AnthropicModel); !ok {
 		t.Fatalf("driver type=%T, want *AnthropicModel", driver)
+	}
+}
+
+func withAnthropicCatalog(t *testing.T) {
+	t.Helper()
+	orig := GetProviderManager()
+	dir, restore := setupProviderTestDir(t, "anthropic.json")
+	t.Cleanup(func() {
+		restore()
+		setProviderManager(orig)
+	})
+	if err := InitProviderManager(dir); err != nil {
+		t.Fatalf("InitProviderManager: %v", err)
+	}
+}
+
+func TestAnthropicChatDefaultsMaxTokensFromCatalogAndPreservesThinkingDefault(t *testing.T) {
+	withSSRFBypass(t)
+	withAnthropicCatalog(t)
+
+	explicit := 4096
+	thinkingOff := false
+	for _, tc := range []struct {
+		name       string
+		model      string
+		config     *ChatConfig
+		wantTokens float64
+		wantThink  string
+	}{
+		{
+			name:       "haiku 5.5 unset max_tokens uses catalog budget and preserves thinking default",
+			model:      "claude-haiku-5-5",
+			config:     &ChatConfig{},
+			wantTokens: 21333,
+		},
+		{
+			name:       "explicit max_tokens overrides catalog budget and preserves thinking default",
+			model:      "claude-haiku-5-5",
+			config:     &ChatConfig{MaxTokens: &explicit},
+			wantTokens: 4096,
+		},
+		{
+			name:       "unknown model keeps fallback max_tokens",
+			model:      "custom-model-unknown",
+			config:     &ChatConfig{},
+			wantTokens: 1024,
+		},
+		{
+			name:       "legacy model omits thinking when explicitly disabled",
+			model:      "claude-3-5-haiku-20241022",
+			config:     &ChatConfig{Thinking: &thinkingOff, RequireThinkingOff: true},
+			wantTokens: 8192,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newAnthropicServer(t, "/v1/messages", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
+				if body["max_tokens"] != tc.wantTokens {
+					t.Errorf("max_tokens=%v, want %v", body["max_tokens"], tc.wantTokens)
+				}
+				thinking, present := body["thinking"]
+				if tc.wantThink == "" {
+					if present {
+						t.Errorf("thinking=%v, want omitted", thinking)
+					}
+				} else {
+					m, ok := thinking.(map[string]interface{})
+					if !ok || m["type"] != tc.wantThink {
+						t.Errorf("thinking=%v, want type %s", thinking, tc.wantThink)
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"content": []map[string]interface{}{{"type": "text", "text": "compiled"}},
+				})
+			})
+			defer srv.Close()
+
+			apiKey := "test-key"
+			resp, err := newAnthropicForTest(srv.URL).ChatWithMessages(
+				t.Context(), tc.model, []Message{{Role: "user", Content: "ping"}},
+				&APIConfig{ApiKey: &apiKey}, tc.config, &common.ModelUsage{},
+			)
+			if err != nil {
+				t.Fatalf("ChatWithMessages: %v", err)
+			}
+			if resp.Answer == nil || *resp.Answer != "compiled" {
+				t.Fatalf("answer=%v, want compiled", resp.Answer)
+			}
+		})
+	}
+}
+
+func TestAnthropicStreamDefaultsMaxTokensFromCatalogAndDisablesThinking(t *testing.T) {
+	withSSRFBypass(t)
+	withAnthropicCatalog(t)
+
+	thinkingOff := false
+	srv := newAnthropicServer(t, "/v1/messages", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
+		if body["max_tokens"] != float64(128000) {
+			t.Errorf("max_tokens=%v, want 128000", body["max_tokens"])
+		}
+		thinking, ok := body["thinking"].(map[string]interface{})
+		if !ok || thinking["type"] != "disabled" {
+			t.Errorf("thinking=%v, want disabled", body["thinking"])
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		for _, event := range []string{
+			`{"type":"message_start","message":{"usage":{"input_tokens":5}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}`,
+			`{"type":"message_stop"}`,
+		} {
+			fmt.Fprintf(w, "data: %s\n\n", event)
+			flusher.Flush()
+		}
+	})
+	defer srv.Close()
+
+	apiKey := "test-key"
+	var answer strings.Builder
+	err := newAnthropicForTest(srv.URL).ChatStreamlyWithSender(
+		t.Context(), "claude-haiku-5-5", []Message{{Role: "user", Content: "ping"}},
+		&APIConfig{ApiKey: &apiKey}, &ChatConfig{Thinking: &thinkingOff, RequireThinkingOff: true}, nil,
+		func(text, _ *string) error {
+			if text != nil && *text != "[DONE]" {
+				answer.WriteString(*text)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("ChatStreamlyWithSender: %v", err)
+	}
+	if answer.String() != "pong" {
+		t.Fatalf("streamed answer=%q, want pong", answer.String())
+	}
+}
+
+func TestAnthropicChatModelThinkingConfig(t *testing.T) {
+	withSSRFBypass(t)
+	withAnthropicCatalog(t)
+
+	thinkingOff := false
+	for _, tc := range []struct {
+		name       string
+		model      string
+		requireOff bool
+		wantThink  string
+	}{
+		{"unset thinking preserves server default", "claude-sonnet-4-5-20250929", false, ""},
+		{"explicit off disables sonnet thinking", "claude-sonnet-4-5-20250929", true, "disabled"},
+		{"explicit off disables haiku 5.5 thinking", "claude-haiku-5-5", true, "disabled"},
+		{"explicit off omits opus 5.5 thinking", "claude-opus-5-5", true, ""},
+		{"explicit off omits sonnet 5.5 thinking", "claude-sonnet-5-5", true, ""},
+		{"explicit off omits fable 5 thinking", "claude-fable-5", true, ""},
+		{"explicit off omits mythos thinking", "claude-mythos-5", true, ""},
+		{"explicit off omits legacy claude 3.5 thinking", "claude-3-5-sonnet-20241022", true, ""},
+	} {
+		for _, streaming := range []bool{false, true} {
+			path := "non-streaming"
+			if streaming {
+				path = "streaming"
+			}
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				srv := newAnthropicServer(t, "/v1/messages", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
+					thinking, present := body["thinking"]
+					if tc.wantThink == "" {
+						if present {
+							t.Errorf("thinking=%v, want omitted", thinking)
+						}
+					} else {
+						m, ok := thinking.(map[string]interface{})
+						if !ok || m["type"] != tc.wantThink {
+							t.Errorf("thinking=%v, want type %s", thinking, tc.wantThink)
+						}
+					}
+					if streaming {
+						w.Header().Set("Content-Type", "text/event-stream")
+						flusher := w.(http.Flusher)
+						for _, event := range []string{
+							`{"type":"message_start","message":{"usage":{"input_tokens":5}}}`,
+							`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}`,
+							`{"type":"message_stop"}`,
+						} {
+							fmt.Fprintf(w, "data: %s\n\n", event)
+							flusher.Flush()
+						}
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{
+						"content": []map[string]interface{}{{"type": "text", "text": "compiled"}},
+					})
+				})
+				defer srv.Close()
+
+				apiKey := "test-key"
+				modelName := tc.model
+				config := &ChatConfig{RequireThinkingOff: tc.requireOff}
+				if tc.requireOff {
+					config.Thinking = &thinkingOff
+				}
+				model := NewChatModel(newAnthropicForTest(srv.URL), &modelName, &APIConfig{ApiKey: &apiKey})
+				if streaming {
+					var answer strings.Builder
+					err := model.ChatStreamlyWithSender(
+						t.Context(), []Message{{Role: "user", Content: "ping"}}, config, nil,
+						func(text, _ *string) error {
+							if text != nil && *text != "[DONE]" {
+								answer.WriteString(*text)
+							}
+							return nil
+						},
+					)
+					if err != nil {
+						t.Fatalf("ChatStreamlyWithSender: %v", err)
+					}
+					if answer.String() != "pong" {
+						t.Fatalf("streamed answer=%q, want pong", answer.String())
+					}
+					return
+				}
+				resp, err := model.ChatWithMessages(
+					t.Context(), []Message{{Role: "user", Content: "ping"}}, config, nil,
+				)
+				if err != nil {
+					t.Fatalf("ChatWithMessages: %v", err)
+				}
+				if resp.Answer == nil || *resp.Answer != "compiled" {
+					t.Fatalf("answer=%v, want compiled", resp.Answer)
+				}
+			})
+		}
+	}
+}
+
+func TestAnthropicMaxTokensGuardsCatalogBudget(t *testing.T) {
+	withAnthropicCatalog(t)
+	thinkingOn := true
+	thinkingOff := false
+	explicitLarge := 96000
+	explicitSmall := 4096
+	for _, tc := range []struct {
+		name      string
+		model     string
+		config    *ChatConfig
+		derived   int
+		want      int
+		wantThink bool
+	}{
+		{"stream uses full catalog max_output", "claude-haiku-5-5", nil, 0, 128000, false},
+		{"non-stream caps derived catalog budget", "claude-haiku-5-5", &ChatConfig{}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, false},
+		{"caller max_tokens above derived cap kept", "claude-haiku-5-5", &ChatConfig{MaxTokens: &explicitLarge}, anthropicNonStreamingMaxTokens, explicitLarge, false},
+		{"undated sonnet streaming budget", "claude-sonnet-4-5", nil, 0, 64000, false},
+		{"undated sonnet non-stream budget", "claude-sonnet-4-5", &ChatConfig{}, anthropicNonStreamingMaxTokens, 21333, false},
+		{"undated sonnet explicit budget", "claude-sonnet-4-5", &ChatConfig{MaxTokens: &explicitSmall}, 0, explicitSmall, false},
+		{"dated sonnet budget", "claude-sonnet-4-5-20250929", nil, 0, 64000, false},
+		{"dated haiku budget", "claude-haiku-4-5-20251001", nil, 0, 64000, false},
+		{"alias uses canonical Anthropic provider budget", "claude-haiku-4-5", nil, 0, 64000, false},
+		{"non-stream caps alias canonical budget", "claude-haiku-4-5", &ChatConfig{}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, false},
+		{"explicit max_tokens wins for alias", "claude-haiku-4-5", &ChatConfig{MaxTokens: &explicitSmall}, anthropicNonStreamingMaxTokens, explicitSmall, false},
+		{"all_models alias max_output equal to context ignored", "claude-fable-latest", nil, 0, anthropicDefaultMaxTokens, false},
+		{"thinking enabled stays server default", "claude-haiku-5-5", &ChatConfig{Thinking: &thinkingOn}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, false},
+		{"PreferThinkingOff disables thinking", "claude-haiku-5-5", &ChatConfig{PreferThinkingOff: true}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, true},
+		{"fable ignores PreferThinkingOff", "claude-fable-5", &ChatConfig{PreferThinkingOff: true}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, false},
+		{"RequireThinkingOff disables thinking", "claude-haiku-5-5", &ChatConfig{RequireThinkingOff: true}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, true},
+		{"unset thinking preserves server default", "claude-3-7-sonnet-20250219", &ChatConfig{Thinking: &thinkingOff}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, false},
+		{"claude 3.7 supports explicit thinking off", "claude-3-7-sonnet-20250219", &ChatConfig{Thinking: &thinkingOff, RequireThinkingOff: true}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, true},
+		{"haiku 5.5 supports explicit thinking off", "claude-haiku-5-5", &ChatConfig{RequireThinkingOff: true}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, true},
+		{"opus 5.5 rejects disabled thinking", "claude-opus-5-5", &ChatConfig{RequireThinkingOff: true}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, false},
+		{"sonnet 5.6 rejects disabled thinking", "claude-sonnet-5-6", &ChatConfig{RequireThinkingOff: true}, anthropicNonStreamingMaxTokens, anthropicDefaultMaxTokens, false},
+		{"fable 5 rejects disabled thinking", "claude-fable-5", &ChatConfig{RequireThinkingOff: true}, anthropicNonStreamingMaxTokens, anthropicNonStreamingMaxTokens, false},
+		{"mythos 5 rejects disabled thinking", "claude-mythos-5", &ChatConfig{RequireThinkingOff: true}, anthropicNonStreamingMaxTokens, anthropicDefaultMaxTokens, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := anthropicMaxTokens(tc.model, tc.config, tc.derived); got != tc.want {
+				t.Errorf("anthropicMaxTokens(%q) = %d, want %d", tc.model, got, tc.want)
+			}
+			body := map[string]any{}
+			if err := applyAnthropicChatConfig(body, tc.model, tc.config, tc.derived); err != nil {
+				t.Fatalf("applyAnthropicChatConfig: %v", err)
+			}
+			if body["max_tokens"] != tc.want {
+				t.Errorf("request max_tokens=%v, want %d", body["max_tokens"], tc.want)
+			}
+			_, present := body["thinking"]
+			if present != tc.wantThink {
+				t.Errorf("thinking present=%v, want %v (body=%v)", present, tc.wantThink, body["thinking"])
+			}
+		})
+	}
+}
+
+func TestAnthropicDatedAliasBoundaries(t *testing.T) {
+	withAnthropicCatalog(t)
+	provider := GetProviderManager().FindProvider("Anthropic")
+	sonnet := GetProviderManager().FindModel(provider, "claude-sonnet-4-20250514")
+	if sonnet == nil || sonnet.MaxOutput == nil || *sonnet.MaxOutput != 64000 {
+		t.Fatal("unexpected claude-sonnet-4 catalog budget")
+	}
+	budget := 16384
+	sonnet.MaxOutput = &budget
+	if got := anthropicMaxTokens("claude-sonnet-4", nil, 0); got != budget {
+		t.Errorf("sonnet 4 budget = %d, want %d", got, budget)
+	}
+}
+
+func TestAnthropicDatedAliasSelectsLatest(t *testing.T) {
+	withAnthropicCatalog(t)
+	provider := GetProviderManager().FindProvider("Anthropic")
+	older, latest, collision := 4000, 8000, 16000
+	provider.Models = append(provider.Models,
+		&Model{Name: "claude-example-20250101", MaxOutput: &older},
+		&Model{Name: "CLAUDE-EXAMPLE-20260101", MaxOutput: &latest},
+		&Model{Name: "claude-example-5-20270101", MaxOutput: &collision},
+		&Model{Name: "claude-example-2027010x", MaxOutput: &collision},
+	)
+	if got := anthropicMaxTokens("claude-example", nil, 0); got != latest {
+		t.Errorf("latest dated budget = %d, want %d", got, latest)
+	}
+}
+
+func TestAnthropicStreamTimeoutFollowsBudget(t *testing.T) {
+	for _, tc := range []struct {
+		maxTokens int
+		want      time.Duration
+	}{
+		{1024, streamCallTimeout},
+		{64000, 30 * time.Minute},
+		{128000, time.Hour},
+		{10_000_000, time.Duration(10_000_000) * 28_125_000},
+	} {
+		if got := anthropicStreamTimeout(tc.maxTokens); got != tc.want {
+			t.Errorf("anthropicStreamTimeout(%d) = %v, want %v", tc.maxTokens, got, tc.want)
+		}
 	}
 }
 
@@ -514,5 +1087,162 @@ func TestAnthropicUnsupportedMethods(t *testing.T) {
 	}
 	if _, err := m.ShowTask(ctx, "task-id", &APIConfig{ApiKey: &apiKey}); err == nil || !strings.Contains(err.Error(), "no such method") {
 		t.Errorf("ShowTask: got %v", err)
+	}
+}
+
+// Large integers (>2^53) sent by the model in tool input must survive the
+// decode → re-marshal round trips in both directions; a plain json.Unmarshal
+// widens every number to float64 and silently corrupts the value.
+const largeIntegerLiteral = "1234567890123456789"
+
+func TestAnthropicChatToolInputPreservesLargeIntegers(t *testing.T) {
+	withSSRFBypass(t)
+	srv := newAnthropicServer(t, "/v1/messages", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
+		// The response body carries the literal; the handler's own map decode
+		// must not influence the assertion, which reads only the marshaled
+		// arguments string produced by the adapter.
+		_, _ = w.Write([]byte(`{"content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{"record_id":` + largeIntegerLiteral + `}}],"usage":{"input_tokens":1,"output_tokens":1}}`))
+	})
+	defer srv.Close()
+	apiKey := "test-key"
+	resp, err := newAnthropicForTest(srv.URL).ChatWithMessages(
+		t.Context(),
+		"claude-sonnet-4-5-20250929",
+		[]Message{{Role: "user", Content: "lookup the record"}},
+		&APIConfig{ApiKey: &apiKey},
+		&ChatConfig{},
+		&common.ModelUsage{},
+	)
+	if err != nil {
+		t.Fatalf("ChatWithMessages: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 {
+		t.Fatalf("tool calls=%v, want one", resp.ToolCalls)
+	}
+	fn, _ := resp.ToolCalls[0]["function"].(map[string]interface{})
+	args, _ := fn["arguments"].(string)
+	if !strings.Contains(args, largeIntegerLiteral) {
+		t.Errorf("arguments=%s, want literal %s preserved", args, largeIntegerLiteral)
+	}
+}
+
+func TestAnthropicStreamToolInputPreservesLargeIntegers(t *testing.T) {
+	withSSRFBypass(t)
+	secondPartial := `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"` + largeIntegerLiteral + `}"}}`
+	events := []string{
+		`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{}}}`,
+		`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"record_id\":"}}`,
+		secondPartial,
+		`{"type":"content_block_stop","index":1}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`,
+		`{"type":"message_stop"}`,
+	}
+	srv := newAnthropicServer(t, "/v1/messages", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range events {
+			_, _ = io.WriteString(w, "data: "+event+"\n\n")
+		}
+	})
+	defer srv.Close()
+	apiKey := "test-key"
+	config := &ChatConfig{}
+	err := newAnthropicForTest(srv.URL).ChatStreamlyWithSender(t.Context(), "claude", []Message{{Role: "user", Content: "lookup"}}, &APIConfig{ApiKey: &apiKey}, config, nil, func(text, _ *string) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ChatStreamlyWithSender: %v", err)
+	}
+	if config.ToolCallsResult == nil || len(*config.ToolCallsResult) != 1 {
+		t.Fatalf("tool calls=%v, want one", config.ToolCallsResult)
+	}
+	fn, _ := (*config.ToolCallsResult)[0]["function"].(map[string]interface{})
+	args, _ := fn["arguments"].(string)
+	if !strings.Contains(args, largeIntegerLiteral) {
+		t.Errorf("arguments=%s, want literal %s preserved", args, largeIntegerLiteral)
+	}
+}
+
+func TestAnthropicRequestPreservesLargeIntegerToolArgs(t *testing.T) {
+	withSSRFBypass(t)
+	// The handler runs on its own goroutine; the channel read below is what
+	// establishes the happens-before edge the race detector requires.
+	bodyCh := make(chan []byte, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		bodyCh <- raw
+		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	defer srv.Close()
+	apiKey := "test-key"
+	_, err := newAnthropicForTest(srv.URL).ChatWithMessages(
+		t.Context(),
+		"claude-sonnet-4-5-20250929",
+		[]Message{{Role: "assistant", ToolCalls: []map[string]interface{}{
+			{"id": "call_1", "type": "function", "function": map[string]interface{}{"name": "lookup", "arguments": `{"record_id":` + largeIntegerLiteral + `}`}},
+		}}},
+		&APIConfig{ApiKey: &apiKey},
+		&ChatConfig{},
+		&common.ModelUsage{},
+	)
+	if err != nil {
+		t.Fatalf("ChatWithMessages: %v", err)
+	}
+	rawBody := <-bodyCh
+	if !strings.Contains(string(rawBody), largeIntegerLiteral) {
+		t.Errorf("request body=%s, want literal %s preserved", rawBody, largeIntegerLiteral)
+	}
+}
+
+func TestDecodeToolInputRejectsTrailingData(t *testing.T) {
+	var input map[string]any
+	err := decodeToolInput(`{"amount":1}{"amount":100}`, &input)
+	if err == nil {
+		t.Fatalf("decodeToolInput(%q) accepted trailing JSON value, input=%v", `{"amount":1}{"amount":100}`, input)
+	}
+	if err := decodeToolInput(`{"amount":1} garbage`, &input); err == nil {
+		t.Fatalf("decodeToolInput accepted trailing garbage")
+	}
+	if err := decodeToolInput(`{"amount":1}`, &input); err != nil {
+		t.Fatalf("decodeToolInput rejected clean input: %v", err)
+	}
+}
+
+func TestAnthropicChatRejectsTrailingDataAfterResponse(t *testing.T) {
+	withSSRFBypass(t)
+	// A complete trailing JSON value walks the err==nil branch of the second
+	// decode and must still be rejected; malformed trailing bytes fail inside
+	// the decode itself, so both shapes below assert rejection only.
+	srv := newAnthropicServer(t, "/v1/messages", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
+		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}} {"dup":true}`))
+	})
+	defer srv.Close()
+	apiKey := "test-key"
+	_, err := newAnthropicForTest(srv.URL).ChatWithMessages(
+		t.Context(),
+		"claude-sonnet-4-5-20250929",
+		[]Message{{Role: "user", Content: "hi"}},
+		&APIConfig{ApiKey: &apiKey},
+		&ChatConfig{},
+		&common.ModelUsage{},
+	)
+	if err == nil || !strings.Contains(err.Error(), "trailing data") {
+		t.Fatalf("ChatWithMessages error=%v, want trailing-data rejection", err)
+	}
+	srv2 := newAnthropicServer(t, "/v1/messages", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
+		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}} trailing-garbage`))
+	})
+	defer srv2.Close()
+	if _, err := newAnthropicForTest(srv2.URL).ChatWithMessages(
+		t.Context(),
+		"claude-sonnet-4-5-20250929",
+		[]Message{{Role: "user", Content: "hi"}},
+		&APIConfig{ApiKey: &apiKey},
+		&ChatConfig{},
+		&common.ModelUsage{},
+	); err == nil {
+		t.Fatalf("ChatWithMessages accepted malformed trailing bytes")
 	}
 }

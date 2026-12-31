@@ -12,6 +12,7 @@
 //  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
+//
 
 package knowledge_compile
 
@@ -46,6 +47,10 @@ func (f *recordingNavService) Search(context.Context, string, string, string, []
 	return nil, nil
 }
 
+func (f *recordingNavService) EncodeQueryVector(context.Context, string, string) []float64 {
+	return nil
+}
+
 func (f *recordingNavService) ListClusters(context.Context, string, string, string, int, int) ([]nav.NavNode, int64, error) {
 	return nil, 0, nil
 }
@@ -58,11 +63,17 @@ func (f *recordingNavService) SummariesByDocIDs(context.Context, string, string,
 	return nil
 }
 
-func TestProcessBatchRemovesRetractedDocumentsFromNavigation(t *testing.T) {
+func installRecordingNav(t *testing.T) *recordingNavService {
+	t.Helper()
 	previous := nav.GetNavService()
 	recorder := &recordingNavService{}
 	nav.SetNavService(recorder)
-	defer nav.SetNavService(previous)
+	t.Cleanup(func() { nav.SetNavService(previous) })
+	return recorder
+}
+
+func TestProcessBatchRemovesRetractedDocumentsFromNavigation(t *testing.T) {
+	recorder := installRecordingNav(t)
 
 	consumer := NewConsumer(
 		NewFakeScheduler(),
@@ -87,10 +98,8 @@ func TestProcessBatchRemovesRetractedDocumentsFromNavigation(t *testing.T) {
 }
 
 func TestProcessBatchRetriesWhenNavigationRemovalFails(t *testing.T) {
-	previous := nav.GetNavService()
-	recorder := &recordingNavService{removeErr: context.Canceled}
-	nav.SetNavService(recorder)
-	defer nav.SetNavService(previous)
+	recorder := installRecordingNav(t)
+	recorder.removeErr = context.Canceled
 
 	consumer := NewConsumer(
 		NewFakeScheduler(),
@@ -108,10 +117,7 @@ func TestProcessBatchRetriesWhenNavigationRemovalFails(t *testing.T) {
 }
 
 func TestProcessBatchReaddsEnabledDocumentToNavigation(t *testing.T) {
-	previous := nav.GetNavService()
-	recorder := &recordingNavService{}
-	nav.SetNavService(recorder)
-	defer nav.SetNavService(previous)
+	recorder := installRecordingNav(t)
 
 	consumer := NewConsumer(
 		NewFakeScheduler(),
@@ -142,10 +148,7 @@ func TestProcessBatchReaddsEnabledDocumentToNavigation(t *testing.T) {
 }
 
 func TestProcessBatchRemovesNavigationForGraphOnlyDocument(t *testing.T) {
-	previous := nav.GetNavService()
-	recorder := &recordingNavService{}
-	nav.SetNavService(recorder)
-	defer nav.SetNavService(previous)
+	recorder := installRecordingNav(t)
 
 	consumer := NewConsumer(
 		NewFakeScheduler(),

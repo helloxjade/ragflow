@@ -1,3 +1,19 @@
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
 // Package component — Agent unit tests.
 //
 // Tests inject a canned agentRunner to verify the component contract
@@ -15,9 +31,12 @@ package component
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -28,9 +47,12 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/flow/agent/react"
 	"github.com/cloudwego/eino/schema"
+	"gorm.io/gorm"
 
 	"ragflow/internal/agent/runtime"
 	agenttool "ragflow/internal/agent/tool"
+	"ragflow/internal/common"
+	"ragflow/internal/entity/models"
 )
 
 // withAgentRunner replaces the package-level agentRunner for the duration
@@ -66,8 +88,227 @@ func TestAgent_NoToolsReAct(t *testing.T) {
 	if len(toolCalls) != 0 {
 		t.Errorf("tool_calls=%d, want 0", len(toolCalls))
 	}
+	if _, exists := out["tool_invocations"]; exists {
+		t.Errorf("tool_invocations unexpectedly present without tool calls: %#v", out["tool_invocations"])
+	}
 	if calls != 1 {
 		t.Errorf("runner called %d times, want 1", calls)
+	}
+}
+
+func TestAgent_PopulatesStructuredFromOutputsSchema(t *testing.T) {
+	withAgentRunner(t, func(_ context.Context, _ AgentParam) (*schema.Message, error) {
+		return &schema.Message{
+			Role:    schema.Assistant,
+			Content: "```json\n{\"records\":[{\"ruleId\":\"r1\",\"verdict\":\"PASS\"}],\"opinion\":{\"conclusion\":\"PASS\"}}\n```",
+		}, nil
+	})
+
+	c := NewAgentComponent(agentParamFromMap(map[string]any{
+		"model_id": "stub",
+		"outputs": map[string]any{
+			"structured": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"records": map[string]any{"type": "array"},
+					"opinion": map[string]any{"type": "object"},
+				},
+				"required": []any{"records"},
+			},
+		},
+	}))
+	out, err := c.Invoke(t.Context(), nil, map[string]any{
+		"user_prompt": "summarize",
+	})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	structured, ok := out["structured"].(map[string]any)
+	if !ok {
+		t.Fatalf("structured missing or wrong type: %T (%v)", out["structured"], out["structured"])
+	}
+	if _, ok := structured["records"]; !ok {
+		t.Fatalf("structured.records missing: %#v", structured)
+	}
+	if got, want := out["content"], `{"records":[{"ruleId":"r1","verdict":"PASS"}],"opinion":{"conclusion":"PASS"}}`; got != want {
+		t.Errorf("content=%q, want cleaned JSON %q", got, want)
+	}
+}
+
+func TestAgentOutputStructureFromPreservesSchema(t *testing.T) {
+	schema := agentOutputStructureFrom(map[string]any{
+		"outputs": map[string]any{
+			"structured": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"records": map[string]any{"type": "array"},
+					"opinion": map[string]any{"type": "object"},
+				},
+				"required": []any{"records"},
+			},
+		},
+	})
+	if got, _ := schema["type"].(string); got != "object" {
+		t.Fatalf("expected full schema preserved, got %#v", schema)
+	}
+	keys := structuredExpectedKeySet(schema)
+	if len(keys) != 1 {
+		t.Fatalf("expected only required keys, got %#v", keys)
+	}
+	if _, ok := keys["records"]; !ok {
+		t.Fatalf("records key missing: %#v", keys)
+	}
+}
+
+func TestStructuredExpectedKeySet_PropertiesWithoutRequired(t *testing.T) {
+	keys := structuredExpectedKeySet(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"id":   map[string]any{"type": "integer"},
+			"note": map[string]any{"type": "string"},
+		},
+	})
+	if len(keys) != 0 {
+		t.Fatalf("properties without required must not imply required keys, got %#v", keys)
+	}
+	parsed, ok := matchAgentOutputStructure(`{"id":1}`, map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"id":   map[string]any{"type": "integer"},
+			"note": map[string]any{"type": "string"},
+		},
+	})
+	if !ok {
+		t.Fatal("optional note missing should still match")
+	}
+	if _, ok := parsed["id"]; !ok {
+		t.Fatalf("parsed=%#v", parsed)
+	}
+}
+
+func TestMatchAgentOutputStructure_RejectsWrongType(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"id": map[string]any{"type": "integer"},
+		},
+		"required": []any{"id"},
+	}
+	if _, ok := matchAgentOutputStructure(`{"id":"wrong"}`, schema); ok {
+		t.Fatal("string id must fail integer type check")
+	}
+	if _, ok := matchAgentOutputStructure(`{"id":1}`, schema); !ok {
+		t.Fatal("integer id should pass")
+	}
+}
+
+func TestMatchAgentOutputStructure_RejectsNullForObjectSchema(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"id": map[string]any{"type": "integer"},
+		},
+	}
+	if _, ok := matchAgentOutputStructure("null", schema); ok {
+		t.Fatal("null must fail an object schema")
+	}
+	if _, ok := matchAgentOutputStructure("null", map[string]any{
+		"properties": map[string]any{
+			"id": map[string]any{"type": "integer"},
+		},
+	}); !ok {
+		t.Fatal("omitted type must still accept null")
+	}
+	if _, ok := matchAgentOutputStructure("null", map[string]any{
+		"type":       []any{"object", "null"},
+		"properties": map[string]any{"id": map[string]any{"type": "integer"}},
+		"required":   []any{"id"},
+	}); !ok {
+		t.Fatal("type union that includes null must accept null")
+	}
+}
+
+func TestMatchAgentOutputStructure_RejectsAdditionalProperties(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"id": map[string]any{"type": "integer"},
+		},
+		"additionalProperties": false,
+	}
+	if _, ok := matchAgentOutputStructure(`{"id":1,"unexpected":true}`, schema); ok {
+		t.Fatal("undeclared key must fail when additionalProperties is false")
+	}
+	if _, ok := matchAgentOutputStructure(`{"id":1}`, schema); !ok {
+		t.Fatal("declared key should pass")
+	}
+}
+
+func TestMatchAgentOutputStructure_AcceptsTypeUnion(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"note": map[string]any{"type": []any{"string", "null"}},
+		},
+		"required": []any{"note"},
+	}
+	if _, ok := matchAgentOutputStructure(`{"note":1}`, schema); ok {
+		t.Fatal("number must fail a string|null property")
+	}
+	if _, ok := matchAgentOutputStructure(`{"note":"ok"}`, schema); !ok {
+		t.Fatal("string should pass a string|null property")
+	}
+	if _, ok := matchAgentOutputStructure(`{"note":null}`, schema); !ok {
+		t.Fatal("null should pass a string|null property")
+	}
+}
+
+func TestAgent_StructuredDeferredEmitsCleanedContent(t *testing.T) {
+	withAgentRunner(t, func(ctx context.Context, _ AgentParam) (*schema.Message, error) {
+		runtime.EmitAgentMessage(ctx, "", "thinking")
+		return &schema.Message{
+			Role:    schema.Assistant,
+			Content: "```json\n{\"records\":[]}\n```",
+		}, nil
+	})
+
+	ctx := runtime.WithComponentExecutionOptions(t.Context(), runtime.ComponentExecutionOptions{
+		DeferAgentToMessage: true,
+	})
+	c := NewAgentComponent(agentParamFromMap(map[string]any{
+		"model_id": "stub",
+		"outputs": map[string]any{
+			"structured": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"records": map[string]any{"type": "array"},
+				},
+				"required": []any{"records"},
+			},
+		},
+	}))
+	out, err := c.Invoke(ctx, nil, map[string]any{"user_prompt": "hello"})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	deferred, ok := out["content"].(*runtime.DeferredStream)
+	if !ok || deferred == nil {
+		t.Fatalf("content=%T, want *runtime.DeferredStream", out["content"])
+	}
+
+	var streamed strings.Builder
+	final, err := deferred.Open(ctx, func(contentDelta, _ string) {
+		streamed.WriteString(contentDelta)
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	want := `{"records":[]}`
+	if got := streamed.String(); got != want {
+		t.Fatalf("streamed=%q, want cleaned %q", got, want)
+	}
+	if got, _ := final["content"].(string); got != want {
+		t.Fatalf("final content=%q, want %q", got, want)
 	}
 }
 
@@ -306,7 +547,7 @@ func TestReactCheckerStreamsThinkingBeforeAgentReturns(t *testing.T) {
 	})
 
 	opt, future := react.WithMessageFuture()
-	emitDone := emitAgentModelStreams(ctx, future, false)
+	emitDone := emitAgentModelStreams(ctx, future, false, false)
 
 	streamCh := make(chan *schema.StreamReader[*schema.Message], 1)
 	errCh := make(chan error, 1)
@@ -544,19 +785,27 @@ func TestAgent_ForwardsThinkingParam(t *testing.T) {
 		return &schema.Message{Role: schema.Assistant, Content: "ok"}, nil
 	})
 
-	cmp, err := New("Agent", map[string]any{
-		"model_id":    "stub",
-		"user_prompt": "hello",
-		"thinking":    "enabled",
-	})
-	if err != nil {
-		t.Fatalf("New(Agent): %v", err)
-	}
-	if _, err = cmp.Invoke(t.Context(), nil, nil); err != nil {
-		t.Fatalf("Invoke: %v", err)
-	}
-	if gotThinking != "enabled" {
-		t.Fatalf("runner thinking = %q, want enabled", gotThinking)
+	for _, thinking := range []string{"", "default", "disabled", "enabled"} {
+		t.Run(thinking, func(t *testing.T) {
+			cmp, err := New("Agent", map[string]any{
+				"model_id":    "stub",
+				"user_prompt": "hello",
+				"thinking":    thinking,
+			})
+			if err != nil {
+				t.Fatalf("New(Agent): %v", err)
+			}
+			if _, err = cmp.Invoke(t.Context(), nil, nil); err != nil {
+				t.Fatalf("Invoke: %v", err)
+			}
+			want := "disabled"
+			if thinking == "enabled" {
+				want = "enabled"
+			}
+			if gotThinking != want {
+				t.Fatalf("runner thinking = %q, want %q", gotThinking, want)
+			}
+		})
 	}
 }
 
@@ -815,6 +1064,51 @@ func TestAgent_ExhaustRoundsError(t *testing.T) {
 	}
 	if got := out["_ERROR"]; got != "**ERROR**: [GraphRunError] exceeds max steps" {
 		t.Fatalf("_ERROR = %v, want step-exhaustion error envelope", got)
+	}
+}
+
+func TestAgent_ToolInvocationsWithRunnerErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		runnerErr    error
+		wantError    bool
+		wantEnvelope bool
+	}{
+		{name: "max steps", runnerErr: fmt.Errorf("[GraphRunError] %w", compose.ErrExceedMaxSteps), wantEnvelope: true},
+		{name: "other failure", runnerErr: errors.New("provider failed"), wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withAgentRunner(t, func(ctx context.Context, p AgentParam) (*schema.Message, error) {
+				recorder := &toolInvocationRecordingTool{
+					InvokableTool: &referenceRecordingFakeTool{out: `{"ok":true}`},
+					name:          "search",
+					recorder:      p.toolInvocations,
+				}
+				if _, err := recorder.InvokableRun(ctx, `{"query":"test"}`); err != nil {
+					return nil, err
+				}
+				return nil, tt.runnerErr
+			})
+
+			out, err := NewAgentComponent(AgentParam{ModelID: "stub", MaxRounds: 1}).Invoke(t.Context(), nil, map[string]any{"user_prompt": "test"})
+			if tt.wantError {
+				if err == nil || !errors.Is(err, tt.runnerErr) {
+					t.Fatalf("Invoke error = %v, want wrapped %v", err, tt.runnerErr)
+				}
+			} else if err != nil {
+				t.Fatalf("Invoke: %v", err)
+			}
+			if tt.wantEnvelope {
+				if got := out["_ERROR"]; got != "**ERROR**: [GraphRunError] exceeds max steps" {
+					t.Fatalf("_ERROR = %v, want step-exhaustion envelope", got)
+				}
+			} else if _, ok := out["_ERROR"]; ok {
+				t.Fatalf("unexpected _ERROR output: %#v", out["_ERROR"])
+			}
+			if invocations, ok := out["tool_invocations"].([]map[string]any); !ok || len(invocations) != 1 {
+				t.Fatalf("tool_invocations = %#v, want one invocation", out["tool_invocations"])
+			}
+		})
 	}
 }
 
@@ -1194,6 +1488,83 @@ func TestAgent_CanvasSubAgentToolNamesAreUniqueAfterNormalization(t *testing.T) 
 	}
 }
 
+func TestAgenticSearchCitationScope(t *testing.T) {
+	previous := agenttool.GetRetrievalService()
+	t.Cleanup(func() { agenttool.SetRetrievalService(previous) })
+	agenttool.SetRetrievalService(&fakeAgentRetrievalService{chunks: []agenttool.RetrievalChunk{
+		{ID: "c1", DocumentID: "d1", DocumentName: "Guide", Content: "Shuttle schedule"},
+		{ID: "c2", DocumentID: "d1", DocumentName: "Guide", Content: "Shuttle fares"},
+		{ID: "c3", DocumentID: "d2", DocumentName: "Map", Content: "Shuttle stops"},
+		{ID: "c4", DocumentID: "d3", DocumentName: "Child", Content: "Ferry schedule"},
+	}})
+	for _, tc := range []struct {
+		name   string
+		cite   bool
+		answer string
+	}{
+		{"disabled", false, "answer"},
+		{"no marker", true, "answer"},
+		{"selected", true, "answer [ID:c1]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := &groundingStreamingInvoker{groundingTestInvoker: groundingTestInvoker{responses: []string{tc.answer}}}
+			prev := getDefaultChatInvoker()
+			t.Cleanup(func() { SetDefaultChatInvoker(prev) })
+			SetDefaultChatInvoker(inv)
+			state := runtime.NewCanvasState("run", "session")
+			state.SeedIdentity("user", "tenant")
+			withAgentRunner(t, func(ctx context.Context, _ AgentParam) (*schema.Message, error) {
+				keyword := "shuttle"
+				if subAgentDepth(ctx) > 0 {
+					keyword = "ferry"
+				}
+				search := agenttool.NewAgenticSearchTool("hybrid_search")
+				out, err := search.InvokableRun(ctx, `{"query":"route","kb_ids":["kb"],"keywords":"`+keyword+`"}`)
+				if err != nil || !strings.Contains(strings.ToLower(out), keyword) {
+					t.Fatalf("search = %q, err = %v", out, err)
+				}
+				if subAgentDepth(ctx) > 0 {
+					if sources := chunksFromState(ctx); len(sources) != 0 {
+						t.Errorf("unexpected child grounding sources: %v", sources)
+					}
+					return &schema.Message{Role: schema.Assistant, Content: "child answer"}, nil
+				}
+				child := &subAgentTool{spec: SubAgentTool{Name: "child", Param: AgentParam{ModelID: "stub", MaxRounds: 1, Cite: true}}}
+				if got, err := child.InvokableRun(ctx, `{"user_prompt":"route"}`); err != nil || got != "child answer" {
+					t.Errorf("child answer = %q, err = %v", got, err)
+				}
+				return &schema.Message{Role: schema.Assistant, Content: "answer"}, nil
+			})
+			c := NewAgentComponent(AgentParam{ModelID: "stub", Cite: tc.cite})
+			out, err := c.Invoke(runtime.WithState(t.Context(), state), nil, map[string]any{"user_prompt": "route"})
+			if err != nil || out["content"] != tc.answer {
+				t.Fatalf("answer = %v, err = %v", out, err)
+			}
+			if tc.cite {
+				if inv.calls != 1 || len(inv.lastReq.Messages) == 0 {
+					t.Fatalf("expected only parent grounding, got %d calls", inv.calls)
+				}
+				prompt := inv.lastReq.Messages[0].Content
+				if !strings.Contains(prompt, "ID: c1") || !strings.Contains(prompt, "ID: c3") || strings.Contains(prompt, "ID: c4") {
+					t.Errorf("unexpected parent grounding prompt: %s", prompt)
+				}
+			} else if inv.calls != 0 {
+				t.Errorf("unexpected grounding calls: %d", inv.calls)
+			}
+			if tc.answer == "answer" {
+				if refs := state.GetRetrievalReference(); refs != nil {
+					t.Errorf("uncited references = %v", refs)
+				}
+				return
+			}
+			chunks, docs := state.GetRetrievalChunks(), state.GetRetrievalDocAggs()
+			if len(chunks) != 1 || chunks[0]["id"] != "c1" || len(docs) != 1 || docs["d1"]["count"] != 1 {
+				t.Errorf("published references = %v", state.GetRetrievalReference())
+			}
+		})
+	}
+}
+
 func TestAgent_SubAgentToolInvokableRunCallsChildAgent(t *testing.T) {
 	var got AgentParam
 	withAgentRunner(t, func(_ context.Context, p AgentParam) (*schema.Message, error) {
@@ -1396,5 +1767,493 @@ func TestAgentDisabledTemperatureAndTopP(t *testing.T) {
 		if p.Temperature == nil || *p.Temperature != 0.2 || p.TopP == nil || *p.TopP != 0.75 {
 			t.Fatal("enabled or unflagged temperature/top_p lost")
 		}
+	}
+}
+
+type recordingRetrievalService struct {
+	datasetIDs []string
+}
+
+func (s *recordingRetrievalService) Search(_ context.Context, _ *gorm.DB, req agenttool.RetrievalRequest) ([]agenttool.RetrievalChunk, error) {
+	s.datasetIDs = req.DatasetIDs
+	return nil, nil
+}
+
+func TestAgentRetrievalCanvasInstances(t *testing.T) {
+	previous := agenttool.GetRetrievalService()
+	fake := &recordingRetrievalService{}
+	agenttool.SetRetrievalService(fake)
+	defer agenttool.SetRetrievalService(previous)
+
+	datasets := []string{"faq", "instructions", "other"}
+	for _, tc := range []struct {
+		name      string
+		functions []string
+		want      []string
+	}{
+		{"defaults", []string{"", "", ""}, []string{"search_my_dateset", "search_my_dateset_2", "search_my_dateset_3"}},
+		{"reserved suffix", []string{"", "", "search_my_dateset_2"}, []string{"search_my_dateset", "search_my_dateset_3", "search_my_dateset_2"}},
+		{"repeated name", []string{"lookup", "lookup", "lookup"}, []string{"lookup", "lookup_2", "lookup_3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var objects []any
+			for i, kb := range datasets {
+				objects = append(objects, map[string]any{
+					"component_name": "Retrieval",
+					"function_name":  tc.functions[i],
+					"params":         map[string]any{"kb_ids": []any{kb}, "retrieval_from": "dataset"},
+				})
+			}
+			p := agentParamFromMap(map[string]any{"tools": objects})
+			tools, err := buildAgentTools(t.Context(), p)
+			if err != nil {
+				t.Fatalf("buildAgentTools: %v (tools %v, params %v)", err, p.Tools, p.ToolParams)
+			}
+			if len(tools) != len(tc.want) {
+				t.Fatalf("got %d tools, want %d", len(tools), len(tc.want))
+			}
+			for i, want := range tc.want {
+				info, err := tools[i].Info(t.Context())
+				if err != nil || info.Name != want {
+					t.Fatalf("tool %d: got %+v, %v, want %s", i, info, err, want)
+				}
+				fake.datasetIDs = nil
+				if _, err := tools[i].(einotool.InvokableTool).InvokableRun(t.Context(), `{"query":"test"}`); err != nil {
+					t.Fatal(err)
+				}
+				if len(fake.datasetIDs) != 1 || fake.datasetIDs[0] != datasets[i] {
+					t.Fatalf("%s searched %v, want %s", want, fake.datasetIDs, datasets[i])
+				}
+			}
+		})
+	}
+}
+
+func TestAgentRetrievalMixedCanvasNames(t *testing.T) {
+	retrieval := map[string]any{"component_name": "Retrieval", "params": map[string]any{"kb_ids": []any{"faq"}}}
+	wiki := map[string]any{"component_name": "Wikipedia", "function_name": "search_my_dateset"}
+	for _, tc := range []struct {
+		name  string
+		items []any
+		want  []string
+	}{
+		{"string first", []any{"retrieval", retrieval}, []string{"search_my_dateset", "search_my_dateset_2"}},
+		{"string last", []any{retrieval, "retrieval"}, []string{"search_my_dateset", "search_my_dateset_2"}},
+		{"lookup key only", []any{wiki, retrieval}, []string{"wikipedia_search", "search_my_dateset"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := agentParamFromMap(map[string]any{"tools": tc.items})
+			tools, err := buildAgentTools(t.Context(), p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tools) != len(tc.want) {
+				t.Fatalf("got %d tools", len(tools))
+			}
+			for i, tool := range tools {
+				info, err := tool.Info(t.Context())
+				if err != nil || info.Name != tc.want[i] {
+					t.Fatalf("tool %d: got %+v, %v, want %s", i, info, err, tc.want[i])
+				}
+				kb, hasKB := p.ToolParams[strings.ToLower(p.Tools[i])]["kb_ids"]
+				_, isObject := tc.items[i].(map[string]any)
+				ids, _ := kb.([]any)
+				if hasKB != (isObject && info.Name != "wikipedia_search") || (hasKB && (len(ids) != 1 || ids[0] != "faq")) {
+					t.Fatalf("unexpected dataset binding for %s: %v", info.Name, p.ToolParams)
+				}
+			}
+		})
+	}
+}
+
+func TestAgentRetrievalConfiguredNames(t *testing.T) {
+	previous := agenttool.GetRetrievalService()
+	fake := &recordingRetrievalService{}
+	agenttool.SetRetrievalService(fake)
+	defer agenttool.SetRetrievalService(previous)
+	retrieval := map[string]any{"component_name": "Retrieval", "params": map[string]any{"kb_ids": []any{"faq"}}}
+	dataset := map[string]any{"component_name": "Retrieval", "params": map[string]any{"dataset_ids": []any{"faq"}}}
+	child := map[string]any{"component_name": "Agent", "function_name": "search_my_dateset_2"}
+	named := map[string]any{"retrieval": map[string]any{"function_name": "lookup_instructions", "kb_ids": []any{"instructions"}}}
+	override := map[string]any{"kb_ids": []any{"instructions"}}
+	other := map[string]any{"component_name": "search_my_dataset", "params": map[string]any{"kb_ids": []any{"inline"}}}
+	for _, tc := range []struct {
+		items     []any
+		overrides map[string]any
+		names     []string
+		datasets  []string
+	}{
+		{[]any{dataset}, map[string]any{"retrieval": override}, []string{"search_my_dateset"}, []string{"instructions"}},
+		{[]any{retrieval}, map[string]any{"retrieval": map[string]any{"dataset_ids": []any{"instructions"}}}, []string{"search_my_dateset"}, []string{"instructions"}},
+		{[]any{retrieval, dataset}, map[string]any{"search_my_dateset_2": named["retrieval"]}, []string{"search_my_dateset", "lookup_instructions"}, []string{"faq", "instructions"}},
+		{[]any{retrieval, dataset, retrieval}, map[string]any{"search_my_dateset_2": map[string]any{"function_name": "search_my_dateset_3"}}, []string{"search_my_dateset", "search_my_dateset_3", "search_my_dateset_4"}, []string{"faq", "faq", "faq"}},
+		{[]any{retrieval, dataset, retrieval}, map[string]any{"search_my_dateset_3": map[string]any{"function_name": "search_my_dateset_2", "dataset_ids": []any{"last"}}}, []string{"search_my_dateset", "search_my_dateset_4", "search_my_dateset_2"}, []string{"faq", "faq", "last"}},
+		{[]any{retrieval, dataset, retrieval}, map[string]any{
+			"search_my_dateset_2": map[string]any{"function_name": "search_my_dateset_3", "kb_ids": []any{"second"}},
+			"search_my_dateset_3": map[string]any{"function_name": "search_my_dateset_2", "dataset_ids": []any{"last"}},
+		}, []string{"search_my_dateset", "search_my_dateset_3", "search_my_dateset_2"}, []string{"faq", "second", "last"}},
+		{[]any{retrieval, "retrieval"}, named, []string{"search_my_dateset", "lookup_instructions"}, []string{"faq", "instructions"}},
+		{[]any{"retrieval", retrieval}, named, []string{"lookup_instructions", "search_my_dateset"}, []string{"instructions", "faq"}},
+		{[]any{retrieval, retrieval, child}, nil, []string{"search_my_dateset", "search_my_dateset_3", "search_my_dateset_2"}, []string{"faq", "faq"}},
+		{[]any{retrieval, retrieval}, map[string]any{"search_my_dateset_2": override}, []string{"search_my_dateset", "search_my_dateset_2"}, []string{"faq", "instructions"}},
+		{[]any{retrieval, other}, map[string]any{
+			"retrieval":         map[string]any{"function_name": "lookup_first", "kb_ids": []any{"first"}},
+			"search_my_dataset": map[string]any{"function_name": "lookup_second", "kb_ids": []any{"second"}},
+		}, []string{"lookup_first", "lookup_second"}, []string{"first", "second"}},
+		{[]any{retrieval, "retrieval"}, map[string]any{"retrieval": override}, []string{"search_my_dateset", "search_my_dateset_2"}, []string{"faq", "instructions"}},
+	} {
+		p := agentParamFromMap(map[string]any{"tools": tc.items, "tool_params": tc.overrides})
+		tools, err := buildAgentTools(t.Context(), p)
+		if err != nil || len(tools) != len(tc.names) {
+			t.Errorf("build tools %v: %v, count %d", tc.names, err, len(tools))
+			continue
+		}
+		for i, tool := range tools {
+			info, err := tool.Info(t.Context())
+			if err != nil || info.Name != tc.names[i] {
+				t.Errorf("tool %d: got %+v, %v, want %s", i, info, err, tc.names[i])
+			}
+			if i < len(tc.datasets) {
+				fake.datasetIDs = nil
+				if _, err := tool.(einotool.InvokableTool).InvokableRun(t.Context(), `{"query":"test"}`); err != nil {
+					t.Fatal(err)
+				}
+				ids := fake.datasetIDs
+				if len(ids) != 1 || ids[0] != tc.datasets[i] {
+					t.Errorf("tool %d: got %v want %s", i, ids, tc.datasets[i])
+				}
+			}
+		}
+	}
+}
+
+func TestAgent_MultipleRetrievalToolsUseFunctionName(t *testing.T) {
+	p := AgentParam{
+		Tools: []string{"search_archa_metodika", "search_archa_data"},
+		ToolParams: map[string]map[string]any{
+			"search_archa_metodika": {
+				"component_name": "Retrieval",
+				"function_name":  "search_archa_metodika",
+				"description":    "Vyhľadávanie v metodike.",
+				"kb_ids":         []any{"kb-metodika"},
+				"top_n":          float64(10),
+			},
+			"search_archa_data": {
+				"component_name": "Retrieval",
+				"function_name":  "search_archa_data",
+				"description":    "Vyhľadávanie v projektovej dokumentácii.",
+				"kb_ids":         []any{"kb-data"},
+				"top_n":          float64(25),
+			},
+		},
+		MaxRounds: 1,
+	}
+	tools, err := buildAgentTools(t.Context(), p)
+	if err != nil {
+		t.Fatalf("buildAgentTools: %v", err)
+	}
+	if len(tools) != 2 {
+		t.Fatalf("len(tools) = %d, want 2", len(tools))
+	}
+	names := make(map[string]bool)
+	for _, tool := range tools {
+		info, err := tool.Info(t.Context())
+		if err != nil {
+			t.Fatalf("tool.Info: %v", err)
+		}
+		names[info.Name] = true
+	}
+	if !names["search_archa_metodika"] || !names["search_archa_data"] {
+		t.Fatalf("expected distinct retrieval tool names, got %v", names)
+	}
+}
+
+func TestAgent_CanvasAliasToolKeepsCanonicalToolParams(t *testing.T) {
+	cases := []struct {
+		name      string
+		component string
+		key       string
+		args      string
+		wantErr   string
+	}{
+		// A 2001-rune query fails after the key check and before any request.
+		{"tinyfish", "TinyFishSearch", "tinyfish", `{"query":"` + strings.Repeat("a", 2001) + `"}`, "query must be at most"},
+		// An unknown time_range fails after the key check and before any request.
+		{"octen", "OctenSearch", "octen", `{"query":"ragflow","time_range":"bogus"}`, "time_range"},
+		// An unknown freshness fails after the key check and before any request.
+		{"gainflow", "GainflowSearch", "gainflow", `{"query":"ragflow","freshness":"bogus"}`, "freshness"},
+		// An unknown time_period fails after the key check and before any request.
+		{"serpwiz", "SerpWizSearch", "serpwiz", `{"query":"ragflow","time_period":"bogus"}`, "time_period"},
+		// The canceled context below fails after the key check and before any request.
+		{"automatio", "AutomatioSearch", "automatio", `{"query":"ragflow"}`, "search canceled"},
+		// A private address fails after the key check and before any request.
+		{"scrapedo_extract", "ScrapeDoExtract", "scrapedo_extract", `{"url":"http://127.0.0.1/"}`, "not a public web address"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := agentParamFromMap(map[string]any{
+				"tools": []any{map[string]any{"component_name": tc.component}},
+				"tool_params": map[string]any{
+					tc.key: map[string]any{"api_key": "configured-key"},
+				},
+			})
+			tools, err := buildAgentTools(t.Context(), p)
+			if err != nil {
+				t.Fatalf("buildAgentTools: %v", err)
+			}
+			if len(tools) != 1 {
+				t.Fatalf("len(tools) = %d, want 1", len(tools))
+			}
+			invokable, ok := tools[0].(einotool.InvokableTool)
+			if !ok {
+				t.Fatalf("tool %T is not invokable", tools[0])
+			}
+			// No case may send a real request.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			out, err := invokable.InvokableRun(ctx, tc.args)
+			if err != nil {
+				t.Fatalf("InvokableRun: %v", err)
+			}
+			if strings.Contains(out, "api_key is required") {
+				t.Fatalf("canonical tool_params key was dropped: %s", out)
+			}
+			if !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("output = %s, want error containing %q", out, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestAgent_OneCLIToolBuildsFromCanvasToolRecord(t *testing.T) {
+	cases := map[string]map[string]any{
+		// The shape the Agent form saves: the session token sits in the tool's
+		// own params under api_key.
+		"tool record params": {
+			"tools": []any{map[string]any{
+				"component_name": "OneCLIRequest",
+				"name":           "OneCLI",
+				"params": map[string]any{
+					"api_key": "oc_agent_configured-token",
+					"api_url": "",
+				},
+			}},
+		},
+		// The Canvas alias keeps settings stored under the registry name.
+		"canonical tool_params": {
+			"tools": []any{map[string]any{"component_name": "OneCLIRequest"}},
+			"tool_params": map[string]any{
+				"onecli": map[string]any{"api_key": "oc_agent_configured-token"},
+			},
+		},
+	}
+	for name, params := range cases {
+		t.Run(name, func(t *testing.T) {
+			tools, err := buildAgentTools(t.Context(), agentParamFromMap(params))
+			if err != nil {
+				t.Fatalf("buildAgentTools: %v", err)
+			}
+			if len(tools) != 1 {
+				t.Fatalf("len(tools) = %d, want 1", len(tools))
+			}
+			info, err := tools[0].Info(t.Context())
+			if err != nil {
+				t.Fatalf("tool.Info: %v", err)
+			}
+			if info.Name != "onecli_request" {
+				t.Fatalf("tool name = %q, want onecli_request", info.Name)
+			}
+			invokable, ok := tools[0].(einotool.InvokableTool)
+			if !ok {
+				t.Fatalf("tool %T is not invokable", tools[0])
+			}
+			// A plain http address fails after the token check and before any request.
+			out, err := invokable.InvokableRun(t.Context(), `{"url":"http://api.example.test/"}`)
+			if err != nil {
+				t.Fatalf("InvokableRun: %v", err)
+			}
+			if strings.Contains(out, "session token") {
+				t.Fatalf("the configured session token was dropped: %s", out)
+			}
+			if !strings.Contains(out, "must start with https://") {
+				t.Fatalf("output = %s, want the https error", out)
+			}
+		})
+	}
+}
+
+func TestAgent_RetrievalToolsNamedLikeTinyFishAliasesStayDistinct(t *testing.T) {
+	p := AgentParam{
+		Tools: []string{"tinyfish", "tinyfish_search"},
+		ToolParams: map[string]map[string]any{
+			"tinyfish": {
+				"component_name": "Retrieval",
+				"function_name":  "tinyfish",
+				"description":    "First retrieval.",
+				"kb_ids":         []any{"kb-a"},
+			},
+			"tinyfish_search": {
+				"component_name": "Retrieval",
+				"function_name":  "tinyfish_search",
+				"description":    "Second retrieval.",
+				"kb_ids":         []any{"kb-b"},
+			},
+		},
+		MaxRounds: 1,
+	}
+	tools, err := buildAgentTools(t.Context(), p)
+	if err != nil {
+		t.Fatalf("buildAgentTools: %v", err)
+	}
+	if len(tools) != 2 {
+		t.Fatalf("len(tools) = %d, want 2", len(tools))
+	}
+	names := make(map[string]bool)
+	for _, tool := range tools {
+		info, err := tool.Info(t.Context())
+		if err != nil {
+			t.Fatalf("tool.Info: %v", err)
+		}
+		names[info.Name] = true
+	}
+	if !names["tinyfish"] || !names["tinyfish_search"] {
+		t.Fatalf("expected distinct retrieval tool names, got %v", names)
+	}
+}
+
+type fakeAgentRetrievalService struct {
+	chunks []agenttool.RetrievalChunk
+}
+
+func (f *fakeAgentRetrievalService) Search(ctx context.Context, db *gorm.DB, req agenttool.RetrievalRequest) ([]agenttool.RetrievalChunk, error) {
+	return f.chunks, nil
+}
+
+func TestAgent_AnthropicReActToolCallLoop(t *testing.T) {
+	t.Setenv(common.EnvAllowAnyHost, "true")
+
+	fakeRetrieval := &fakeAgentRetrievalService{
+		chunks: []agenttool.RetrievalChunk{
+			{ID: "c1", Content: "RAGFlow is an open-source RAG engine based on deep document understanding."},
+		},
+	}
+	prevSvc := agenttool.GetRetrievalService()
+	agenttool.SetRetrievalService(fakeRetrieval)
+	defer agenttool.SetRetrievalService(prevSvc)
+
+	if err := models.InitProviderManager("../../../conf/models"); err != nil {
+		t.Fatal(err)
+	}
+
+	turn := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		turn++
+		body, _ := io.ReadAll(r.Body)
+
+		if turn == 1 {
+			var req map[string]any
+			if err := json.Unmarshal(body, &req); err != nil {
+				t.Errorf("turn 1: unmarshal request body: %v", err)
+			}
+			tools, _ := req["tools"].([]any)
+			if len(tools) == 0 {
+				t.Errorf("turn 1: expected tools in request, got none")
+			} else {
+				t0, _ := tools[0].(map[string]any)
+				if t0["name"] != "search_my_dateset" {
+					t.Errorf("turn 1: expected tool name search_my_dateset, got %v", t0["name"])
+				}
+				schema, _ := t0["input_schema"].(map[string]any)
+				if schema == nil || schema["type"] != "object" {
+					t.Errorf("turn 1: expected object input_schema, got %#v", t0["input_schema"])
+				}
+				props, _ := schema["properties"].(map[string]any)
+				if props == nil || props["query"] == nil {
+					t.Errorf("turn 1: expected query property in input_schema, got %#v", schema["properties"])
+				}
+			}
+
+			// First turn (non-streaming): model decides to call tool
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{
+				"id": "msg_001",
+				"type": "message",
+				"role": "assistant",
+				"content": [
+					{
+						"type": "tool_use",
+						"id": "toolu_01",
+						"name": "search_my_dateset",
+						"input": {"query": "ragflow 是什么"}
+					}
+				],
+				"stop_reason": "tool_use",
+				"usage": {"input_tokens": 50, "output_tokens": 20}
+			}`))
+			return
+		}
+
+		if turn == 2 {
+			if !strings.Contains(string(body), "RAGFlow is an open-source RAG engine based on deep document understanding.") {
+				t.Errorf("turn 2: expected retrieval chunk in request body, got %s", string(body))
+			}
+		}
+
+		// Second turn (streaming): model answers with final text
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		events := []string{
+			`event: message_start` + "\n" + `data: {"type": "message_start", "message": {"id": "msg_002", "type": "message", "role": "assistant", "content": [], "model": "qwen3.5-27b", "usage": {"input_tokens": 80, "output_tokens": 1}}}` + "\n\n",
+			`event: content_block_start` + "\n" + `data: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}` + "\n\n",
+			`event: content_block_delta` + "\n" + `data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "RAGFlow 是一款基于深度文档理解的开源 RAG 引擎。"}}` + "\n\n",
+			`event: content_block_stop` + "\n" + `data: {"type": "content_block_stop", "index": 0}` + "\n\n",
+			`event: message_delta` + "\n" + `data: {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 30}}` + "\n\n",
+			`event: message_stop` + "\n" + `data: {"type": "message_stop"}` + "\n\n",
+		}
+		for _, e := range events {
+			_, _ = w.Write([]byte(e))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	rawJSON := `{
+		"llm_id": "qwen3.5-27b",
+		"driver": "Anthropic",
+		"api_key": "test-key",
+		"base_url": "` + srv.URL + `",
+		"max_rounds": 5,
+		"sys_prompt": "You are a test assistant.",
+		"prompts": [
+			{"role": "user", "content": "The user query is ragflow 是什么"}
+		],
+		"tools": [
+			{
+				"component_name": "Retrieval",
+				"name": "Retrieval",
+				"params": {
+					"dataset_ids": ["8d4eec40b50548cab31d4985bd807e23"]
+				}
+			}
+		]
+	}`
+
+	var params map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &params); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	p := agentParamFromMap(params)
+	msg, err := runEinoReActAgent(context.Background(), p)
+	if err != nil {
+		t.Fatalf("runEinoReActAgent failed: %v", err)
+	}
+	if msg.Content != "RAGFlow 是一款基于深度文档理解的开源 RAG 引擎。" {
+		t.Fatalf("unexpected content: %s", msg.Content)
 	}
 }

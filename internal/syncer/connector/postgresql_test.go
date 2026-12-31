@@ -1,17 +1,17 @@
 //
-// Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//      http://www.apache.org/licenses/LICENSE-2.0
 //
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
 //
 
 package connector
@@ -72,7 +72,7 @@ func newFixturePostgresConnector(t *testing.T, config map[string]any, expect fun
 func TestPostgreSQLConnectorOpenSyncCustomQuery(t *testing.T) {
 	query := "SELECT * FROM products WHERE status = 'active'"
 	updatedAt := mustTime(t, "2026-01-02T03:04:05Z")
-	expected := "SELECT * FROM (SELECT * FROM products WHERE status = 'active') AS ragflow_src ORDER BY ragflow_src.id ASC"
+	expected := "SELECT * FROM (SELECT * FROM products WHERE status = 'active' ) AS ragflow_src ORDER BY ragflow_src.id ASC"
 	connector := newFixturePostgresConnector(t, map[string]any{
 		"host":             "127.0.0.1",
 		"port":             "5432",
@@ -142,7 +142,7 @@ func TestPostgreSQLConnectorOpenSyncIncrementalWindow(t *testing.T) {
 			"password": "secret",
 		},
 	}, func(mock sqlmock.Sqlmock) {
-		expected := "SELECT * FROM (SELECT * FROM products) AS ragflow_src " +
+		expected := "SELECT * FROM (SELECT * FROM products ) AS ragflow_src " +
 			"WHERE ragflow_src.updated_at >= '2026-01-01T00:00:00Z' AND ragflow_src.updated_at <= '2026-01-02T00:00:00Z' " +
 			"ORDER BY ragflow_src.updated_at ASC"
 		mock.ExpectQuery(regexp.QuoteMeta(expected)).WillReturnRows(
@@ -184,10 +184,10 @@ func TestPostgreSQLConnectorOpenSyncAllTables(t *testing.T) {
 		mock.ExpectQuery(regexp.QuoteMeta("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")).WillReturnRows(
 			sqlmock.NewRows([]string{"table_name"}).AddRow("products").AddRow("orders"),
 		)
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."orders") AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."orders" ) AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
 			sqlmock.NewRows([]string{"id", "name"}).AddRow(2, "Order"),
 		)
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."products") AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."products" ) AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
 			sqlmock.NewRows([]string{"id", "name"}).AddRow(1, "Product"),
 		)
 	})
@@ -209,7 +209,7 @@ func TestPostgreSQLConnectorOpenSyncAllTables(t *testing.T) {
 			ids = append(ids, doc.SourceID)
 		}
 	}
-	if len(ids) != 2 || ids[0] != "postgresql:mydb:2" || ids[1] != "postgresql:mydb:1" {
+	if len(ids) != 2 || ids[0] != "postgresql-table:mydb:orders:2" || ids[1] != "postgresql-table:mydb:products:1" {
 		t.Fatalf("source ids = %v", ids)
 	}
 }
@@ -228,7 +228,7 @@ func TestPostgreSQLConnectorOpenPrune(t *testing.T) {
 			"password": "secret",
 		},
 	}, func(mock sqlmock.Sqlmock) {
-		expected := "SELECT ragflow_src.id FROM (SELECT * FROM products) AS ragflow_src"
+		expected := "SELECT ragflow_src.id FROM (SELECT * FROM products ) AS ragflow_src"
 		mock.ExpectQuery(regexp.QuoteMeta(expected)).WillReturnRows(
 			sqlmock.NewRows([]string{"id"}).AddRow(3).AddRow(4),
 		)
@@ -305,7 +305,7 @@ func TestPostgreSQLConnectorOpenSyncMixedCaseTable(t *testing.T) {
 		mock.ExpectQuery(regexp.QuoteMeta("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")).WillReturnRows(
 			sqlmock.NewRows([]string{"table_name"}).AddRow("MixedCase"),
 		)
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."MixedCase") AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."MixedCase" ) AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
 			sqlmock.NewRows([]string{"id", "name"}).AddRow(1, "Item"),
 		)
 	})
@@ -318,9 +318,7 @@ func TestPostgreSQLConnectorOpenSyncMixedCaseTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NextBatch failed: %v", err)
 	}
-	if len(batch.Documents) != 1 || batch.Documents[0].SourceID != "postgresql:mydb:1" {
-		t.Fatalf("documents = %+v", batch.Documents)
-	}
+	assertSyncBatchSourceIDs(t, batch, "postgresql-table:mydb:MixedCase:1")
 }
 
 // TestPostgreSQLConnectorValidate verifies the probe and dialect-specific error message.
@@ -376,7 +374,7 @@ func TestPostgreSQLConnectorFileExtension(t *testing.T) {
 // extension is applied to produced documents.
 func TestPostgreSQLConnectorOpenSyncCustomFileExtension(t *testing.T) {
 	query := "SELECT * FROM products WHERE status = 'active'"
-	expected := "SELECT * FROM (SELECT * FROM products WHERE status = 'active') AS ragflow_src ORDER BY ragflow_src.id ASC"
+	expected := "SELECT * FROM (SELECT * FROM products WHERE status = 'active' ) AS ragflow_src ORDER BY ragflow_src.id ASC"
 	connector := newFixturePostgresConnector(t, map[string]any{
 		"host":            "127.0.0.1",
 		"port":            "5432",
@@ -430,7 +428,7 @@ func TestPostgreSQLConnectorOpenSyncCheckpointEmitted(t *testing.T) {
 			"password": "secret",
 		},
 	}, func(mock sqlmock.Sqlmock) {
-		expected := "SELECT * FROM (SELECT * FROM products) AS ragflow_src " +
+		expected := "SELECT * FROM (SELECT * FROM products ) AS ragflow_src " +
 			"WHERE ragflow_src.updated_at >= '2026-01-01T00:00:00Z' AND ragflow_src.updated_at <= '2026-01-02T00:00:00Z' " +
 			"ORDER BY ragflow_src.updated_at ASC, ragflow_src.id ASC"
 		mock.ExpectQuery(regexp.QuoteMeta(expected)).WillReturnRows(
@@ -482,7 +480,7 @@ func TestPostgreSQLConnectorOpenSyncResumeSkipsToAnchor(t *testing.T) {
 			"password": "secret",
 		},
 	}, func(mock sqlmock.Sqlmock) {
-		expected := "SELECT * FROM (SELECT * FROM products) AS ragflow_src ORDER BY ragflow_src.id ASC"
+		expected := "SELECT * FROM (SELECT * FROM products ) AS ragflow_src ORDER BY ragflow_src.id ASC"
 		mock.ExpectQuery(regexp.QuoteMeta(expected)).WillReturnRows(
 			sqlmock.NewRows([]string{"id", "name"}).AddRow(1, "A").AddRow(2, "B").AddRow(3, "C"),
 		)
@@ -531,12 +529,12 @@ func TestPostgreSQLConnectorOpenSyncResumeMultiTable(t *testing.T) {
 		)
 		// Tables run sorted (orders, products), and the anchor is in the last
 		// table, so orders is skipped without being executed.
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."products") AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."products" ) AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
 			sqlmock.NewRows([]string{"id", "name"}).AddRow(1, "P1").AddRow(3, "P3"),
 		)
 	})
 
-	anchor := "postgresql:mydb:1"
+	anchor := "postgresql-table:mydb:products:1"
 	session, err := connector.OpenSync(t.Context(), SyncRequest{
 		FromBeginning: true,
 		Resume:        &SyncCheckpoint{Cursor: encodeRDBMSCursor("products", "id", anchor), SourceID: anchor},
@@ -544,16 +542,7 @@ func TestPostgreSQLConnectorOpenSyncResumeMultiTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenSync failed: %v", err)
 	}
-	batch, err := session.NextBatch(context.Background())
-	if err != nil {
-		t.Fatalf("NextBatch failed: %v", err)
-	}
-	if len(batch.Documents) != 1 || batch.Documents[0].SourceID != "postgresql:mydb:3" {
-		t.Fatalf("documents = %+v", batch.Documents)
-	}
-	if _, err = session.NextBatch(context.Background()); !errors.Is(err, io.EOF) {
-		t.Fatalf("NextBatch EOF = %v", err)
-	}
+	assertSyncBatchThenEOF(t, session, "postgresql-table:mydb:products:3")
 }
 
 // TestPostgreSQLConnectorOpenSyncResumeAnchorMissing verifies an anchor that
@@ -570,7 +559,7 @@ func TestPostgreSQLConnectorOpenSyncResumeAnchorMissing(t *testing.T) {
 			"password": "secret",
 		},
 	}, func(mock sqlmock.Sqlmock) {
-		expected := "SELECT * FROM (SELECT * FROM products) AS ragflow_src ORDER BY ragflow_src.id ASC"
+		expected := "SELECT * FROM (SELECT * FROM products ) AS ragflow_src ORDER BY ragflow_src.id ASC"
 		mock.ExpectQuery(regexp.QuoteMeta(expected)).WillReturnRows(
 			sqlmock.NewRows([]string{"id", "name"}).AddRow(1, "A"),
 		)
@@ -654,8 +643,8 @@ func TestPostgreSQLConnectorOpenSyncOrderingFallback(t *testing.T) {
 			"password": "secret",
 		},
 	}, func(mock sqlmock.Sqlmock) {
-		ordered := "SELECT * FROM (SELECT * FROM products) AS ragflow_src ORDER BY ragflow_src.id ASC"
-		unordered := "SELECT * FROM (SELECT * FROM products) AS ragflow_src"
+		ordered := "SELECT * FROM (SELECT * FROM products ) AS ragflow_src ORDER BY ragflow_src.id ASC"
+		unordered := "SELECT * FROM (SELECT * FROM products ) AS ragflow_src"
 		mock.ExpectQuery(regexp.QuoteMeta(ordered)).WillReturnError(
 			&pgconn.PgError{Code: "42703", Message: "column ragflow_src.id does not exist"},
 		)
@@ -694,7 +683,7 @@ func TestPostgreSQLConnectorOpenSyncResumeOrderingFallback(t *testing.T) {
 			"password": "secret",
 		},
 	}, func(mock sqlmock.Sqlmock) {
-		ordered := "SELECT * FROM (SELECT * FROM products) AS ragflow_src ORDER BY ragflow_src.id ASC"
+		ordered := "SELECT * FROM (SELECT * FROM products ) AS ragflow_src ORDER BY ragflow_src.id ASC"
 		mock.ExpectQuery(regexp.QuoteMeta(ordered)).WillReturnError(
 			&pgconn.PgError{Code: "42703", Message: "column ragflow_src.id does not exist"},
 		)
@@ -732,10 +721,10 @@ func TestPostgreSQLConnectorOpenSyncCheckpointQueryName(t *testing.T) {
 		)
 		// Tables run sorted (orders, products); orders holds the last document
 		// and products is empty, so the checkpoint must still point at orders.
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."orders") AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."orders" ) AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
 			sqlmock.NewRows([]string{"id", "name"}).AddRow(1, "A"),
 		)
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."products") AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT * FROM (SELECT * FROM "public"."products" ) AS ragflow_src ORDER BY ragflow_src.id ASC`)).WillReturnRows(
 			sqlmock.NewRows([]string{"id", "name"}),
 		)
 	})
@@ -748,9 +737,7 @@ func TestPostgreSQLConnectorOpenSyncCheckpointQueryName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NextBatch failed: %v", err)
 	}
-	if len(batch.Documents) != 1 || batch.Documents[0].SourceID != "postgresql:mydb:1" {
-		t.Fatalf("documents = %+v", batch.Documents)
-	}
+	assertSyncBatchSourceIDs(t, batch, "postgresql-table:mydb:orders:1")
 	if batch.Checkpoint == nil {
 		t.Fatalf("checkpoint is nil, want resume checkpoint")
 	}
@@ -782,7 +769,7 @@ func TestPostgreSQLConnectorOpenSyncIncrementalResumeComposite(t *testing.T) {
 			"password": "secret",
 		},
 	}, func(mock sqlmock.Sqlmock) {
-		expected := "SELECT * FROM (SELECT * FROM products) AS ragflow_src " +
+		expected := "SELECT * FROM (SELECT * FROM products ) AS ragflow_src " +
 			"WHERE ragflow_src.updated_at >= '2026-01-01T00:00:00Z' AND ragflow_src.updated_at <= '2026-01-02T00:00:00Z' " +
 			"ORDER BY ragflow_src.updated_at ASC, ragflow_src.id ASC"
 		mock.ExpectQuery(regexp.QuoteMeta(expected)).WillReturnRows(

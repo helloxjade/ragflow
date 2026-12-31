@@ -1,5 +1,7 @@
 # AGENTS.md
 
+When working in the enterprise repository, also read [AGENTS-ee.md](AGENTS-ee.md) in this directory and follow its EE-specific rules.
+
 This file provides guidance to Claude Code (claude.ai/code) when working with the RAGFlow frontend (`web/`).
 
 ## Project Overview
@@ -45,15 +47,35 @@ The frontend serves only the **Go** backend. There is no runtime backend detecti
 
 Do not reintroduce backend-variant primitives or detection helpers (e.g. a `useIsGoBackend` hook, `pickByBackend`, `<BackendVariant>`, or an `/api/v1/language` probe) and do not create `go/`-vs-`python/` variant directories or files.
 
+### Protected Enterprise Extension Points
+
+Treat `src/ee-stub/` and all files within it as protected enterprise extension points. Do not refactor, rename, move, or delete them during OSS development or general cleanup, even if they appear unused or return no-op values. Preserve their exported interfaces, shared imports, call sites, and directory aliases. Changes to these extension points require explicitly requested enterprise work coordinated with the enterprise implementations, because otherwise they can break EE features.
+
 ### CSS and Layout Debugging
 
 When fixing CSS/layout issues (especially flex truncation, ellipsis, or element sizing), **always inspect the full parent hierarchy** for `flex-shrink`, `min-width`, and `overflow` constraints before applying fixes like `min-w-0`. Do not repeatedly apply the same fix without verifying the root cause.
 
 - Before editing, explain: (1) the full flex/container hierarchy from the target element up to the nearest non-flex ancestor, (2) what constraint is actually causing the bug, and (3) how the proposed fix addresses that root cause.
 
+### Text Overflow
+
+Any element rendering **user-generated or server-returned text** (names, titles, descriptions, file names, messages) inside a bounded container (card, table cell, dialog title, list item, badge, select trigger, button) must have an explicit overflow strategy. Never assume real data is short.
+
+- Choose deliberately: single-line `truncate`, multi-line `line-clamp-N`, or intentional wrapping with `break-words`. Rendering with no strategy is a defect — long real-world data always finds it.
+- `truncate` needs a width constraint to bite: add `min-w-0` on every flex ancestor between the text and the element that actually constrains the width (flex children default to `min-width: auto` and won't shrink below content size).
+- Keep truncated text revealable: prefer the shared `TruncatedText` component (`src/components/truncated-text.tsx`), which shows a tooltip only when truncation actually occurs.
+- Long i18n strings count as long text — a label that fits in Chinese may overflow in English.
+- When overflow is suspected or the user asks, verify with extreme input (100+ characters, an unbroken no-space string, a CJK/Latin mix) using the `overflow-check` skill (`.claude/skills/overflow-check`), which scans the rendered page in a real browser. jsdom and lint cannot measure layout.
+
 ### Color Tokens
 
-When writing or modifying styles, **use the project-defined color tokens from `src/tailwind.css`** (e.g., `bg-bg-base`, `text-text-primary`, `text-text-secondary`, `text-text-disabled`, `border-border-button`, `bg-bg-card`). Do not use arbitrary hex/RGB values or Tailwind's default palette colors (e.g., `emerald-500`, `blue-400`) directly in component class names. These tokens are defined for both light and dark modes and keep the UI consistent with the design system.
+When writing or modifying styles, **use the existing design colors defined under the `/* design colors */` marker in `tailwind.css`** (e.g., `bg-bg-base`, `text-text-primary`, `text-text-secondary`, `text-text-disabled`, `border-border-button`, `bg-bg-card`). Do not use arbitrary hex/RGB values or Tailwind's default palette colors (e.g., `emerald-500`, `blue-400`) directly in component class names. These tokens are defined for both light and dark modes and keep the UI consistent with the design system.
+
+**Do not add new colors to `tailwind.css` (or anywhere else) when a design color already exists.** Reuse the tokens under `/* design colors */` (and their dark-mode counterparts in `.dark`) — `--bg-base`, `--bg-card`, `--bg-component`, `--bg-input`, `--bg-canvas`, `--bg-list`, `--text-primary`, `--text-secondary`, `--text-disabled`, `--border-default`, `--border-accent`, `--border-button`, `--accent-primary`, `--graph-node-*`, `--bg-accent`, `--state-*`, `--team-*`, `--bg-member`, `--text-primary-inverse`, `--text-secondary-inverse`. Pick the closest existing token instead of introducing a new variable for a one-off shade. Adding a color token is only acceptable when no existing design color can represent it, and requires explicit user approval.
+
+### Tailwind Theme Config
+
+Do not assume Tailwind's default theme values. `tailwind.config.js` customizes the theme: `borderRadius` is fully redefined with non-default values (`rounded-xl` = 8px, `rounded-3xl` = 12px, `rounded-4xl` = 16px, plus `rounded-dialog`), while `screens`, `colors`, `borderWidth`, `fontFamily`, `backgroundImage`, `keyframes`, and `animation` extend the defaults with project tokens (`3xl`/`4xl` screens, `border-0.5`, semantic colors that must come from `src/tailwind.css` — see Color Tokens above). Before using a named scale class whose pixel value matters, check the matching key in `tailwind.config.js`. When a design gives an explicit pixel value, prefer the named scale that already matches it (e.g. 12px → `rounded-3xl`), and match sibling elements in the same component; use an arbitrary value such as `rounded-[12px]` only when no named scale matches, or a semantic token (e.g. `rounded-dialog`).
 
 ### Scope and Boundaries
 
@@ -125,6 +147,14 @@ Interface types are split between two folders:
 
 Model-related endpoints (LLM provider / factory / my LLM, etc.) are consolidated in `src/services/llm-service.ts` rather than scattered across hooks. For GET endpoints, register with `method: 'get'` in the service, and on the call site pass `true` as the second argument to use the native axios config (e.g., `service.listProviders({ params: { available: true } }, true)`).
 
+### Module Dependency Direction
+
+`src/components/`, `src/hooks/`, `src/services/`, and `src/utils/` are shared layers: **they must not import from `src/pages/`**. A page may import from shared layers, never the reverse. (Legacy exceptions exist, e.g. `src/components/pipeline-operator-tabs/`; do not add new ones, and prefer lifting when you touch such code.)
+
+When page code gains a second consumer (e.g. a page form reused inside a dialog), lift the **whole self-contained subtree** — its `components/`, `hooks/`, `schema.ts`, `constant.ts`, `utils.ts` — into a feature folder under `src/components/` (precedent: `compilation-template-group/`, `pipeline-operator-tabs/`) using `git mv` to preserve history. Keep the subtree's internal structure and relative imports unchanged, and slim the route page down to a thin wrapper (route params, navigation, header). Never lift a single file out of a subtree — that multiplies cross-layer imports instead of removing them. Page-only logic (route params, return-navigation helpers) stays in the page directory.
+
+`src/utils/` is for pure functions only — shared React components and hooks live in `src/components/` and `src/hooks/`, never in `src/utils/`.
+
 ### Shared UI Component Lock
 
 The folder `src/components/ui/` is the project's **shared UI library** — it contains both official shadcn/ui primitives and project-authored common components built on top of shadcn. Both kinds are intended to be reused across the app and **must not be modified casually**.
@@ -133,6 +163,23 @@ The folder `src/components/ui/` is the project's **shared UI library** — it co
 - If a component does not meet requirements, **wrap or compose it** in a new component **outside** `src/components/ui/` (e.g., under `src/components/` or a feature folder), and customize via `className`, `props`, or composition.
 - Exceptions require **explicit user approval** in the same conversation. When in doubt, ask first and propose a wrapper-based alternative.
 - Adding a new shared component to `src/components/ui/`, or upgrading a shadcn primitive via the official `shadcn` CLI, is allowed only when the user explicitly requests it.
+
+### Prefer Shared Building Blocks
+
+**Do not hand-roll ad-hoc elements when a shared component, hook, util, or constant already covers the need.** Before writing a raw styled element or a local helper, check the shared layers first and prefer the highest-level abstraction that covers the use case:
+
+- **Feature-level components before primitives**: when a shared component already provides the interaction, use it instead of importing its underlying shadcn/Radix primitives or recreating equivalent JSX. Common examples:
+  - Selects, including searchable selects → `SelectWithSearch` from `src/components/originui/select-with-search.tsx`.
+  - Tooltips → `RAGFlowTooltip`; form-field help → `FormTooltip` from `src/components/ui/tooltip.tsx`.
+  - Destructive-action confirmations → `ConfirmDeleteDialog` from `src/components/confirm-delete-dialog.tsx`.
+- Basic primitives without a higher-level wrapper may be composed directly via `variant`/`size`/`className` (e.g. an icon-only action is `<Button variant="ghost" size="icon">` or `variant="static" size="auto"`, not a raw `<button className="...">`).
+- Reusable logic → existing hooks in `src/hooks/` (or `ahooks`).
+- Pure helpers → existing utils in `src/utils/` (or `lodash`/`dayjs`).
+- Domain constant lists → the page's `constant/` directory.
+
+Writing your own one-off version of something the shared layer already provides is a defect, not a style choice. Beyond the `ui/` primitives, `src/components/` already covers most recurring needs — empty states, truncation tooltips, confirm/rename dialogs, list-page scaffolding (filter bar, pagination, skeletons), icons, avatars, and layout wrappers — so skim `src/components/`, `src/hooks/`, and `src/utils/` before writing anything new.
+
+If an existing wrapper lacks a required capability, prefer extending its API or composing it in a component outside `src/components/ui/` rather than bypassing it. A missing prop or a small styling difference alone is not a reason to drop to the underlying primitive; any exception needs a written justification and reviewer approval.
 
 ### React Patterns and Conventions
 
@@ -146,6 +193,8 @@ The folder `src/components/ui/` is the project's **shared UI library** — it co
 - Avoid camelCase or SCREAMING_SNAKE_CASE for components and top-level constants.
 - **Place domain constant lists in the page's `constant/` directory** (e.g. `pages/agent/constant/pipeline.tsx`) when they belong to an existing family of constants there (like `ChunkerOperators`, `SingleOperators`), instead of declaring them locally next to their consumer. Keeping related lists in one file makes their overlaps and differences visible and gives new entries a single obvious home.
 - **Name things semantically, not generically.** A name should say what the value holds or what the callback does, so call sites read naturally. Don't leak a generic underlying-primitive API into your own component's public props — rename at the wrapper boundary (e.g., a tabs wrapper exposes `activeTab` / `onTabChange`, mapped internally to Radix's `value` / `onValueChange`), and align with what callers already name the state. Same for variables and functions: `hiddenNodeIds` over `nodeIdSet`, `pickByBackend` over `resolveVariant`.
+- **Remove source-domain naming when copying pages or components.** Immediately rename copied components and other domain-specific identifiers for the destination domain and responsibility (for example, `MemoryLayout`, not `DatasetWrapper`). Before finishing, search the changed files for source-domain terms and review the final diff for copy-over residue; type-checking and lint do not catch semantically incorrect names.
+- **Use enums for repeated finite string values.** When the same string value is referenced in multiple places (state initialization, comparisons, JSX values, or similar logic), define a string enum and use its members instead of repeating raw string literals.
 - Avoid duplicating component structures in JSX; favor render props or reusable components.
 
 ### Utility Libraries and Reuse

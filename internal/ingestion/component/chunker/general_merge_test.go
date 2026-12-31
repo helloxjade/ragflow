@@ -28,9 +28,9 @@ import (
 
 func TestMergeGeneralUnitsAllowsOneBoundaryOverflow(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "alpha", DocType: "text", CKType: "text", TKNums: intPtr(2)},
-		{Text: "beta", DocType: "text", CKType: "text", TKNums: intPtr(2)},
-		{Text: "gamma", DocType: "text", CKType: "text", TKNums: intPtr(2)},
+		{Text: "alpha", DocType: "text", TKNums: intPtr(2)},
+		{Text: "beta", DocType: "text", TKNums: intPtr(2)},
+		{Text: "gamma", DocType: "text", TKNums: intPtr(2)},
 	}
 
 	got := mergeGeneralUnits(units, 3, 0, "\n")
@@ -39,6 +39,33 @@ func TestMergeGeneralUnitsAllowsOneBoundaryOverflow(t *testing.T) {
 	}
 	if count := intValue(got[0].TKNums); count != 4 {
 		t.Errorf("first chunk tokens = %d, want running sum 4", count)
+	}
+}
+
+func TestMergeGeneralUnitsWithSourcesCompactsRowsAndTracksPDFSpans(t *testing.T) {
+	page1 := json.RawMessage(`[[1,10,20,30,40]]`)
+	page2 := json.RawMessage(`[[2,11,21,31,41]]`)
+	page3 := json.RawMessage(`[[3,12,22,32,42]]`)
+	units := []schema.ChunkDoc{
+		{Text: " "},
+		{Text: "甲", TKNums: intPtr(2), PDFPositions: page1},
+		{Text: "beta", TKNums: intPtr(2), PDFPositions: page2},
+		{Text: "tail", TKNums: intPtr(2), PDFPositions: page3},
+	}
+	first := &units[0]
+	rows, spans := mergeGeneralUnitsWithSources(units, pdfUnitSources(units), 3, 0, "\n")
+	if got := generalChunkTexts(rows); !reflect.DeepEqual(got, []string{"甲\nbeta", "tail"}) {
+		t.Fatalf("merged text = %q", got)
+	}
+	if &rows[0] != first {
+		t.Fatal("merged rows did not reuse the input backing array")
+	}
+	want := [][]pdfSourceSpan{
+		{{start: 0, end: len("甲"), pdfPositions: page1}, {start: len("甲\n"), end: len("甲\nbeta"), pdfPositions: page2}},
+		{{start: 0, end: len("tail"), pdfPositions: page3}},
+	}
+	if !reflect.DeepEqual(spans, want) {
+		t.Fatalf("source spans = %+v, want %+v", spans, want)
 	}
 }
 
@@ -58,8 +85,8 @@ func TestSameSpreadsheetTableUsesPositionSheet(t *testing.T) {
 
 func TestMergeGeneralUnitsMergesWhenCurrentEqualsCap(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "at cap", DocType: "text", CKType: "text", TKNums: intPtr(3)},
-		{Text: "overflow", DocType: "text", CKType: "text", TKNums: intPtr(1)},
+		{Text: "at cap", DocType: "text", TKNums: intPtr(3)},
+		{Text: "overflow", DocType: "text", TKNums: intPtr(1)},
 	}
 
 	got := mergeGeneralUnits(units, 3, 0, "\n")
@@ -70,9 +97,9 @@ func TestMergeGeneralUnitsMergesWhenCurrentEqualsCap(t *testing.T) {
 
 func TestMergeGeneralUnitsKeepsOversizedAtomWhole(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "before", DocType: "text", CKType: "text", TKNums: intPtr(2)},
-		{Text: "oversized atom stays whole", DocType: "text", CKType: "text", TKNums: intPtr(8)},
-		{Text: "after", DocType: "text", CKType: "text", TKNums: intPtr(1)},
+		{Text: "before", DocType: "text", TKNums: intPtr(2)},
+		{Text: "oversized atom stays whole", DocType: "text", TKNums: intPtr(8)},
+		{Text: "after", DocType: "text", TKNums: intPtr(1)},
 	}
 
 	got := mergeGeneralUnits(units, 3, 0, "\n")
@@ -83,9 +110,9 @@ func TestMergeGeneralUnitsKeepsOversizedAtomWhole(t *testing.T) {
 
 func TestMergeGeneralUnitsAppliesUnconditionalCharacterOverlap(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "abcdefghij@@1\t0\t1\t2\t3##", DocType: "text", CKType: "text", TKNums: intPtr(2)},
-		{Text: "klmnopqrst", DocType: "text", CKType: "text", TKNums: intPtr(2)},
-		{Text: "uvwxyzABCD", DocType: "text", CKType: "text", TKNums: intPtr(2)},
+		{Text: "abcdefghij@@1\t0\t1\t2\t3##", DocType: "text", TKNums: intPtr(2)},
+		{Text: "klmnopqrst", DocType: "text", TKNums: intPtr(2)},
+		{Text: "uvwxyzABCD", DocType: "text", TKNums: intPtr(2)},
 	}
 
 	got := mergeGeneralUnits(units, 2, 50, "\n")
@@ -106,9 +133,9 @@ func TestApplyGeneralOverlapDoesNotAccumulatePositions(t *testing.T) {
 		return json.RawMessage(fmt.Sprintf("[[%d,0,10,0,5]]", page))
 	}
 	chunks := []schema.ChunkDoc{
-		{Text: "alpha beta", DocType: "text", CKType: "text", PDFPositions: position(1), Positions: position(1)},
-		{Text: "gamma delta", DocType: "text", CKType: "text", PDFPositions: position(2), Positions: position(2)},
-		{Text: "epsilon zeta", DocType: "text", CKType: "text", PDFPositions: position(3), Positions: position(3)},
+		{Text: "alpha beta", DocType: "text", PDFPositions: position(1), Positions: position(1)},
+		{Text: "gamma delta", DocType: "text", PDFPositions: position(2), Positions: position(2)},
+		{Text: "epsilon zeta", DocType: "text", PDFPositions: position(3), Positions: position(3)},
 	}
 
 	got := applyGeneralOverlap(chunks, 50, "\n")
@@ -125,10 +152,10 @@ func TestApplyGeneralOverlapDoesNotAccumulatePositions(t *testing.T) {
 
 func TestMergeMarkdownUnitsCarriesCharacterOverlapIntoNextBudget(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "alpha beta", DocType: "text", CKType: "text"},
-		{Text: "gamma delta", DocType: "text", CKType: "text"},
-		{Text: "epsilon zeta", DocType: "text", CKType: "text"},
-		{Text: "eta theta", DocType: "text", CKType: "text"},
+		{Text: "alpha beta", DocType: "text"},
+		{Text: "gamma delta", DocType: "text"},
+		{Text: "epsilon zeta", DocType: "text"},
+		{Text: "eta theta", DocType: "text"},
 	}
 	for i := range units {
 		units[i].TKNums = intPtr(tokenizeStr(units[i].Text))
@@ -153,20 +180,18 @@ func TestMergeMarkdownUnitsOverlapKeepsCurrentChunkMetadata(t *testing.T) {
 		{
 			Text:       "alpha beta",
 			DocType:    "text",
-			CKType:     "text",
 			Image:      "previous-image",
 			ImgID:      "previous-image-id",
 			PageNumber: &previousPage,
 			Positions:  json.RawMessage(`[[0,0,10,0,10]]`),
-			Extra:      map[string]json.RawMessage{"previous": json.RawMessage(`true`)},
+			Fields:     map[string]any{"previous": true},
 		},
 		{
 			Text:       "gamma delta",
 			DocType:    "text",
-			CKType:     "text",
 			PageNumber: &currentPage,
 			Positions:  json.RawMessage(`[[0,0,10,20,30]]`),
-			Extra:      map[string]json.RawMessage{"current": json.RawMessage(`true`)},
+			Fields:     map[string]any{"current": true},
 		},
 	}
 	for i := range units {
@@ -193,21 +218,20 @@ func TestMergeMarkdownUnitsOverlapKeepsCurrentChunkMetadata(t *testing.T) {
 	if string(got[1].Positions) != `[[0,0,10,0,10],[0,0,10,20,30]]` {
 		t.Errorf("overlap chunk positions = %s, want previous and current positions", got[1].Positions)
 	}
-	if _, ok := got[1].Extra["previous"]; ok {
-		t.Errorf("overlap chunk inherited previous extra metadata: %#v", got[1].Extra)
+	if _, ok := got[1].Fields["previous"]; ok {
+		t.Errorf("overlap chunk inherited previous extra metadata: %#v", got[1].Fields)
 	}
-	if _, ok := got[1].Extra["current"]; !ok {
-		t.Errorf("overlap chunk lost current extra metadata: %#v", got[1].Extra)
+	if _, ok := got[1].Fields["current"]; !ok {
+		t.Errorf("overlap chunk lost current extra metadata: %#v", got[1].Fields)
 	}
 }
 
 func TestMergeMarkdownUnitsStripsFoldedHeadingFromTableContextAbove(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "## Section", DocType: "text", CKType: "heading", TKNums: intPtr(1)},
+		{Text: "## Section", DocType: "text", Layout: "heading", TKNums: intPtr(1)},
 		{
 			Text:         "<table></table>",
 			DocType:      "table",
-			CKType:       "table",
 			ContextAbove: "## Section",
 			TKNums:       intPtr(1),
 		},
@@ -226,12 +250,11 @@ func TestMergeMarkdownUnitsStripsFoldedHeadingFromTableContextAbove(t *testing.T
 
 func TestMergeMarkdownUnitsStripsOnlyFoldedHeadingFromTableContextAbove(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "intro", DocType: "text", CKType: "text", TKNums: intPtr(1)},
-		{Text: "## Section", DocType: "text", CKType: "heading", TKNums: intPtr(1)},
+		{Text: "intro", DocType: "text", TKNums: intPtr(1)},
+		{Text: "## Section", DocType: "text", Layout: "heading", TKNums: intPtr(1)},
 		{
 			Text:         "<table></table>",
 			DocType:      "table",
-			CKType:       "table",
 			ContextAbove: "intro\n## Section",
 			TKNums:       intPtr(1),
 		},
@@ -247,32 +270,31 @@ func TestMergeMarkdownUnitsStripsOnlyFoldedHeadingFromTableContextAbove(t *testi
 
 func TestMergeMarkdownUnitsKeepsImageWithMediaContextStandalone(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "before", DocType: "text", CKType: "text", TKNums: intPtr(1)},
+		{Text: "before", DocType: "text", TKNums: intPtr(1)},
 		{
 			Text:         "figure",
 			DocType:      "image",
-			CKType:       "image",
 			ContextAbove: "before",
 			ContextBelow: "after",
 			Image:        "data:image/png;base64,AAAA",
 			TKNums:       intPtr(1),
 		},
-		{Text: "after", DocType: "text", CKType: "text", TKNums: intPtr(1)},
+		{Text: "after", DocType: "text", TKNums: intPtr(1)},
 	}
 	got := mergeMarkdownUnits(markdownSplit{chunks: units, blockStarts: []bool{true, true, true}, shortHeadings: []bool{false, false, false}}, 10, 0)
 	if len(got) != 3 {
 		t.Fatalf("chunks = %d, want text, image, text", len(got))
 	}
-	if got[1].CKType != "image" || got[1].ContextAbove != "before" || got[1].ContextBelow != "after" {
+	if itemDocType(got[1]) != "image" || got[1].ContextAbove != "before" || got[1].ContextBelow != "after" {
 		t.Fatalf("image chunk = %#v, want preserved media context", got[1])
 	}
 }
 
 func TestMergeMarkdownUnitsStartsNewChunkForIncomingHeading(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "Background details", DocType: "text", CKType: "text", TKNums: intPtr(1)},
-		{Text: "## Architecture", DocType: "text", CKType: "heading", TKNums: intPtr(1)},
-		{Text: "The architecture is split into parser and chunker.", DocType: "text", CKType: "text", TKNums: intPtr(1)},
+		{Text: "Background details", DocType: "text", TKNums: intPtr(1)},
+		{Text: "## Architecture", DocType: "text", Layout: "heading", TKNums: intPtr(1)},
+		{Text: "The architecture is split into parser and chunker.", DocType: "text", TKNums: intPtr(1)},
 	}
 
 	got := mergeMarkdownUnits(markdownSplit{chunks: units, blockStarts: []bool{true, true, true}, shortHeadings: []bool{false, true, false}}, 3, 0)
@@ -282,14 +304,14 @@ func TestMergeMarkdownUnitsStartsNewChunkForIncomingHeading(t *testing.T) {
 	}) {
 		t.Fatalf("markdown chunks = %q, want body and heading/body chunks", texts)
 	}
-	if got[1].CKType != "text" {
-		t.Fatalf("heading/body chunk CKType = %q, want text after heading absorption", got[1].CKType)
+	if got[1].Layout != "" {
+		t.Fatalf("heading/body chunk Layout = %q, want cleared after heading absorption", got[1].Layout)
 	}
 }
 
 func TestShortMarkdownHeadingBudgetIgnoresATXMarker(t *testing.T) {
 	content := strings.TrimSpace(strings.Repeat("word ", 49))
-	unit := schema.ChunkDoc{CKType: "heading", Text: "## " + content}
+	unit := schema.ChunkDoc{Layout: "heading", Text: "## " + content}
 	if tokenizeStr(content) >= 50 {
 		t.Fatalf("test heading content unexpectedly reached threshold: %d", tokenizeStr(content))
 	}
@@ -304,9 +326,9 @@ func TestShortMarkdownHeadingBudgetIgnoresATXMarker(t *testing.T) {
 func TestMergeGeneralUnitsOverlapDoesNotCopyPreviousMediaMetadata(t *testing.T) {
 	previousPage := 4
 	units := []schema.ChunkDoc{
-		{Text: "first", DocType: "text", CKType: "text", TKNums: intPtr(2), Image: "previous-image", ImgID: "previous-image-id", PageNumber: &previousPage, Extra: map[string]json.RawMessage{"source": json.RawMessage(`"previous"`)}},
-		{Text: "second", DocType: "text", CKType: "text", TKNums: intPtr(2)},
-		{Text: "third", DocType: "text", CKType: "text", TKNums: intPtr(2)},
+		{Text: "first", DocType: "text", TKNums: intPtr(2), Image: "previous-image", ImgID: "previous-image-id", PageNumber: &previousPage, Fields: map[string]any{"source": "previous"}},
+		{Text: "second", DocType: "text", TKNums: intPtr(2)},
+		{Text: "third", DocType: "text", TKNums: intPtr(2)},
 	}
 
 	got := mergeGeneralUnits(units, 4, 50, "\n")
@@ -320,8 +342,8 @@ func TestMergeGeneralUnitsOverlapDoesNotCopyPreviousMediaMetadata(t *testing.T) 
 	if current.PageNumber != nil {
 		t.Fatalf("overlap chunk copied previous page number: %v", current.PageNumber)
 	}
-	if _, ok := current.Extra["source"]; ok {
-		t.Fatalf("overlap chunk copied previous extra metadata: %#v", current.Extra)
+	if _, ok := current.Fields["source"]; ok {
+		t.Fatalf("overlap chunk copied previous extra metadata: %#v", current.Fields)
 	}
 }
 
@@ -337,16 +359,16 @@ func TestTakeContextSentencesPreservesBoundarySelection(t *testing.T) {
 
 func TestMergeGeneralUnitsKeepsMediaAtomicAndBreaksTextRun(t *testing.T) {
 	units := []schema.ChunkDoc{
-		{Text: "before", DocType: "text", CKType: "text", TKNums: intPtr(1)},
-		{Text: "A|B", DocType: "table", CKType: "table", TKNums: intPtr(2)},
-		{Text: "after", DocType: "text", CKType: "text", TKNums: intPtr(1)},
+		{Text: "before", DocType: "text", TKNums: intPtr(1)},
+		{Text: "A|B", DocType: "table", TKNums: intPtr(2)},
+		{Text: "after", DocType: "text", TKNums: intPtr(1)},
 	}
 
 	got := mergeGeneralUnits(units, 10, 0, "\n")
 	if texts := generalChunkTexts(got); !reflect.DeepEqual(texts, []string{"before", "A|B", "after"}) {
 		t.Fatalf("texts = %q", texts)
 	}
-	if got[1].DocType != "table" || got[1].CKType != "table" {
+	if itemDocType(got[1]) != "table" {
 		t.Errorf("table type changed: %#v", got[1])
 	}
 }
@@ -355,22 +377,20 @@ func TestMergeGeneralUnitsCombinesPositionsAndMetadata(t *testing.T) {
 	first := schema.ChunkDoc{
 		Text:         "alpha",
 		DocType:      "text",
-		CKType:       "text",
 		TKNums:       intPtr(1),
 		Image:        "image-a",
 		Positions:    json.RawMessage(`[[0,0,10,0,10]]`),
 		PDFPositions: json.RawMessage(`[[0,0,10,0,10]]`),
-		Extra:        map[string]json.RawMessage{"source_order": json.RawMessage(`1`)},
+		Fields:       map[string]any{"source_order": 1},
 		PageNumber:   intPtr(4),
 	}
 	second := schema.ChunkDoc{
 		Text:         "beta",
 		DocType:      "text",
-		CKType:       "text",
 		TKNums:       intPtr(1),
 		Positions:    json.RawMessage(`[[0,0,10,20,30]]`),
 		PDFPositions: json.RawMessage(`[[0,0,10,20,30]]`),
-		Extra:        map[string]json.RawMessage{"heading_level": json.RawMessage(`2`)},
+		Fields:       map[string]any{"heading_level": 2},
 	}
 
 	got := mergeGeneralUnits([]schema.ChunkDoc{first, second}, 1, 0, "\n")
@@ -389,8 +409,8 @@ func TestMergeGeneralUnitsCombinesPositionsAndMetadata(t *testing.T) {
 	if string(got[0].PDFPositions) != `[[0,0,10,0,10],[0,0,10,20,30]]` {
 		t.Errorf("PDF positions = %s", got[0].PDFPositions)
 	}
-	if string(got[0].Extra["source_order"]) != "1" || string(got[0].Extra["heading_level"]) != "2" {
-		t.Errorf("extra metadata = %#v", got[0].Extra)
+	if got[0].Fields["source_order"] != 1 || got[0].Fields["heading_level"] != 2 {
+		t.Errorf("extra metadata = %#v", got[0].Fields)
 	}
 }
 
@@ -494,7 +514,7 @@ func generalTextInput(text string) map[string]any {
 
 func outputChunks(t *testing.T, out map[string]any) []map[string]any {
 	t.Helper()
-	chunks, ok := out["chunks"].([]map[string]any)
+	chunks, ok := schema.ChunkCarrierToMaps(out["chunks"])
 	if !ok {
 		t.Fatalf("chunks = %T, want []map[string]any", out["chunks"])
 	}

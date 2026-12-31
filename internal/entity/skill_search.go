@@ -16,8 +16,6 @@
 
 package entity
 
-import "time"
-
 // FieldWeight represents the weight configuration for a field
 type FieldWeight struct {
 	Enabled bool    `json:"enabled"`
@@ -53,7 +51,7 @@ type SkillSearchConfig struct {
 	SimilarityThreshold    float64 `gorm:"column:similarity_threshold;default:0.2" json:"similarity_threshold"`
 	FieldConfig            JSONMap `gorm:"column:field_config;type:json" json:"field_config"`
 	RerankID               *string `gorm:"column:rerank_id;size:128" json:"rerank_id,omitempty"`
-	TenantRerankID         *string `gorm:"column:tenant_rerank_id;size:32" json:"tenant_rerank_id,omitempty"`
+	TenantRerankID         *string `gorm:"column:tenant_rerank_id;size:35" json:"tenant_rerank_id,omitempty"`
 	TopK                   int64   `gorm:"column:top_k;default:10" json:"top_k"`
 	IndexVersion           string  `gorm:"column:index_version;size:32;default:'1.0.0'" json:"index_version"`
 	BaseModel
@@ -89,7 +87,7 @@ func (s *SkillSearchConfig) ToMap() map[string]interface{} {
 		result["create_time"] = s.CreateTime
 	}
 	if s.UpdateTime != nil {
-		result["update_time"] = time.UnixMilli(*s.UpdateTime).Format("2006-01-02 15:04:05")
+		result["update_time"] = *s.UpdateTime
 	}
 
 	return result

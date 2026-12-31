@@ -1,3 +1,19 @@
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
 package pdf
 
 import (
@@ -158,7 +174,7 @@ func TestOCR_FallbackIntegration_NoDeepDoc(t *testing.T) {
 
 	cfg := pdf.DefaultParserConfig()
 	p := NewParser(cfg)
-	result, err := p.ParseRaw(t.Context(), mockEng, mockDLA)
+	result, err := p.ParseRawViaPageClient(t.Context(), mockEng, mockDLA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +207,7 @@ func TestNoDeepDoc_PdfOxideUnmapped_KeepsChars(t *testing.T) {
 	mockEng := &MockEngine{Chars: map[int][]pdf.TextChar{0: chars}, NumPages: 1}
 	mockDLA := &MockDocAnalyzer{Healthy: true}
 	p := NewParser(pdf.DefaultParserConfig())
-	result, err := p.ParseRaw(t.Context(), mockEng, mockDLA)
+	result, err := p.ParseRawViaPageClient(t.Context(), mockEng, mockDLA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,11 +332,13 @@ func TestOCR_MergeChars(t *testing.T) {
 		}
 		chars := []pdf.TextChar{{X0: 10, X1: 20, Top: 10, Bottom: 20, Text: "A", PageNumber: 0}}
 		boxes := p.ocrMergeChars(t.Context(), dummyImg, chars, mock, 0, pdf.DlaScale)
-		if len(boxes) != 1 {
-			t.Fatalf("expected 1 box (OCR), got %d", len(boxes))
+		// The OCR box is filled from the image; the native char no detect box
+		// covers is kept (detection must not drop native text).
+		if len(boxes) != 2 {
+			t.Fatalf("expected 2 boxes (OCR + uncovered native), got %d", len(boxes))
 		}
-		if boxes[0].Text != "OCR" {
-			t.Errorf("expected OCR text 'OCR', got %q", boxes[0].Text)
+		if boxes[0].Text != "A" || boxes[1].Text != "OCR" {
+			t.Errorf("expected native 'A' then OCR 'OCR', got %q,%q", boxes[0].Text, boxes[1].Text)
 		}
 	})
 
@@ -332,8 +350,9 @@ func TestOCR_MergeChars(t *testing.T) {
 		}
 		chars := []pdf.TextChar{{X0: 10, X1: 20, Top: 10, Bottom: 20, Text: "A", PageNumber: 0}}
 		boxes := p.ocrMergeChars(t.Context(), dummyImg, chars, mock, 0, pdf.DlaScale)
-		if len(boxes) != 0 {
-			t.Fatalf("expected 0 boxes (empty OCR), got %d", len(boxes))
+		// Empty OCR output is dropped; the uncovered native char survives.
+		if len(boxes) != 1 || boxes[0].Text != "A" {
+			t.Fatalf("expected 1 native box 'A', got %+v", boxes)
 		}
 	})
 
@@ -512,7 +531,7 @@ func TestTableSectionCaptionInHTML(t *testing.T) {
 // text boxes that are mostly OUTSIDE the cell, even with cellIsEmpty=true.
 // The 0.3 threshold should not match a wide box that barely touches a
 // narrow cell — this would cause body text to leak into table cells.
-// TestParser_ConcurrentSafety verifies that Parser.ParseRaw() is safe for
+// TestParser_ConcurrentSafety verifies that Parser.ParseRawViaPageClient() is safe for
 // concurrent use. 8 goroutines each call Parse 5 times on the same Parser
 // instance. Run with -race.
 func TestParser_ConcurrentSafety(t *testing.T) {
@@ -525,7 +544,7 @@ func TestParser_ConcurrentSafety(t *testing.T) {
 		wg.Go(func() {
 			for range 5 {
 				eng := &MockEngine{NumPages: 2}
-				if _, err := p.ParseRaw(t.Context(), eng, mockDLA); err != nil {
+				if _, err := p.ParseRawViaPageClient(t.Context(), eng, mockDLA); err != nil {
 					t.Errorf("ParseRaw: %v", err)
 				}
 			}
@@ -544,7 +563,7 @@ func TestParseRaw_PageDimensions(t *testing.T) {
 	cfg := pdf.DefaultParserConfig()
 	cfg.Zoom = 3
 	p := NewParser(cfg)
-	result, err := p.ParseRaw(t.Context(), eng, mockDLA)
+	result, err := p.ParseRawViaPageClient(t.Context(), eng, mockDLA)
 	if err != nil {
 		t.Fatalf("ParseRaw: %v", err)
 	}
@@ -565,7 +584,7 @@ func TestParseRaw_ZeroZoom_NoNaN(t *testing.T) {
 	cfg := pdf.DefaultParserConfig()
 	cfg.Zoom = 0
 	p := NewParser(cfg)
-	result, err := p.ParseRaw(t.Context(), eng, mockDLA)
+	result, err := p.ParseRawViaPageClient(t.Context(), eng, mockDLA)
 	if err != nil {
 		t.Fatalf("ParseRaw: %v", err)
 	}

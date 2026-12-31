@@ -46,6 +46,7 @@ type Client struct {
 	client           *redis.Client
 	luaDeleteIfEqual *redis.Script
 	luaTokenBucket   *redis.Script
+	luaMediaPut      *redis.Script
 	luaAutoIncrement *redis.Script
 	config           config.KvrocksConfig
 }
@@ -104,6 +105,53 @@ const (
 
 		return {1, tokens}
 	`
+
+	luaMediaPutScript = `
+		local media_key  = KEYS[1]
+		local digest_key = KEYS[2]
+		local state_key  = KEYS[3]
+		local digest     = ARGV[1]
+		local value      = ARGV[2]
+		local max_images = tonumber(ARGV[3])
+		local max_bytes  = tonumber(ARGV[4])
+		local ttl        = tonumber(ARGV[5])
+		local manifest_key = ARGV[6]
+		local manifest_member = ARGV[7]
+
+		local function track_manifest()
+			if manifest_key ~= "" then
+				redis.call("SADD", manifest_key, manifest_member)
+				redis.call("EXPIRE", manifest_key, ttl)
+			end
+		end
+
+		if redis.call("SISMEMBER", digest_key, digest) == 1 then
+			if redis.call("EXISTS", media_key) == 0 then
+				redis.call("SET", media_key, value, "EX", ttl)
+				redis.call("EXPIRE", digest_key, ttl)
+				redis.call("EXPIRE", state_key, ttl)
+				track_manifest()
+			end
+			return {1, 0}
+		end
+
+		local images = redis.call("SCARD", digest_key)
+		local bytes  = tonumber(redis.call("HGET", state_key, "bytes") or "0")
+		if max_images > 0 and images >= max_images then
+			return {0, 0}
+		end
+		if max_bytes > 0 and #value > max_bytes - bytes then
+			return {0, 0}
+		end
+
+		redis.call("SET", media_key, value, "EX", ttl)
+		track_manifest()
+		redis.call("SADD", digest_key, digest)
+		redis.call("HINCRBY", state_key, "bytes", #value)
+		redis.call("EXPIRE", digest_key, ttl)
+		redis.call("EXPIRE", state_key, ttl)
+		return {2, 1}
+	`
 )
 
 // Init initializes the Kvrocks client. Kvrocks is the only supported cache/queue
@@ -119,28 +167,10 @@ func Init(ctx context.Context) error {
 			return
 		}
 
-		client := redis.NewClient(&redis.Options{
-			Addr:     fmt.Sprintf("%s:%d", kvrocksConfig.Host, kvrocksConfig.Port),
-			Password: kvrocksConfig.Password,
-			DB:       kvrocksConfig.DB,
-		})
-
-		// Test connection
-		redisCtx, cancel := context.WithTimeout(ctx, server.DefaultConnectTimeout)
-		defer cancel()
-
-		if err := client.Ping(redisCtx).Err(); err != nil {
-			initErr = fmt.Errorf("failed to connect to Kvrocks: %w", err)
+		globalClient, initErr = Dial(ctx, kvrocksConfig)
+		if initErr != nil {
 			return
 		}
-
-		globalClient = &Client{
-			client:           client,
-			config:           kvrocksConfig,
-			luaDeleteIfEqual: redis.NewScript(luaDeleteIfEqualScript),
-			luaTokenBucket:   redis.NewScript(luaTokenBucketScript),
-		}
-
 		common.Info("Kvrocks client initialized",
 			zap.String("host", kvrocksConfig.Host),
 			zap.Int("port", kvrocksConfig.Port),
@@ -148,6 +178,18 @@ func Init(ctx context.Context) error {
 		)
 	})
 	return initErr
+}
+
+// Dial opens a client with its own connection pool.
+func Dial(ctx context.Context, cfg config.KvrocksConfig) (*Client, error) {
+	client := redis.NewClient(&redis.Options{Addr: fmt.Sprintf("%s:%d", cfg.Host, cfg.Port), Password: cfg.Password, DB: cfg.DB})
+	check, cancel := context.WithTimeout(ctx, server.DefaultConnectTimeout)
+	defer cancel()
+	if err := client.Ping(check).Err(); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("failed to connect to Kvrocks: %w", err)
+	}
+	return &Client{client: client, config: cfg, luaDeleteIfEqual: redis.NewScript(luaDeleteIfEqualScript), luaTokenBucket: redis.NewScript(luaTokenBucketScript), luaMediaPut: redis.NewScript(luaMediaPutScript)}, nil
 }
 
 // Get gets global Redis client instance
@@ -368,68 +410,483 @@ func (r *Client) Set(ctx context.Context, key string, value string, exp time.Dur
 	return true
 }
 
-// SetNX sets value only if key does not exist
-//
-// Deprecated: prefer SetNXErr, which surfaces transport errors instead of
-// collapsing them into "lock held". Callers that only need a yes/no answer
-// for an idempotent write can keep using SetNX; callers that retry on
-// contention (notably DistributedLock.Acquire / SpinAcquire) should call
-// SetNXErr so a connection outage is not mistaken for a held lock.
-func (r *Client) SetNX(ctx context.Context, key string, value string, exp time.Duration) bool {
-	ok, _ := r.SetNXErr(ctx, key, value, exp)
-	return ok
+const (
+	modelCacheIndexKey       = "model:index:global"
+	modelCacheTTLConfigKey   = "model:config:ttl_ms"
+	modelCacheLimitConfigKey = "model:config:max_entries"
+	modelCacheMetricsKey     = "model:metrics:global"
+	maxModelCacheEntries     = int64(1<<53 - 1)
+)
+
+var getModelCacheScript = redis.NewScript(`
+local value = redis.call('GET', KEYS[1])
+if value then
+	redis.call('HINCRBY', KEYS[2], 'hits', 1)
+	return {1, value}
+end
+redis.call('HINCRBY', KEYS[2], 'misses', 1)
+return {0, ''}
+`)
+
+var setWithGlobalLimitScript = redis.NewScript(`
+local index_key = KEYS[1]
+local cache_key = KEYS[2]
+local ttl_key = KEYS[3]
+local max_entries_key = KEYS[4]
+local metrics_key = KEYS[5]
+local value = ARGV[1]
+local ttl_ms = tonumber(redis.call('GET', ttl_key))
+if ttl_ms == nil then
+	ttl_ms = tonumber(ARGV[2])
+	redis.call('SET', ttl_key, ttl_ms)
+end
+local max_entries = tonumber(redis.call('GET', max_entries_key))
+if max_entries == nil then
+	max_entries = tonumber(ARGV[3])
+	redis.call('SET', max_entries_key, max_entries)
+end
+local redis_time = redis.call('TIME')
+local now = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
+local expiry = now + ttl_ms
+
+local entries = redis.call('ZRANGE', index_key, 0, -1, 'WITHSCORES')
+for i = 1, #entries, 2 do
+	local member = entries[i]
+	local expiry = tonumber(entries[i + 1]) or 0
+	if expiry <= now or redis.call('EXISTS', member) == 0 then
+		redis.call('DEL', member)
+		redis.call('ZREM', index_key, member)
+	end
+end
+
+redis.call('SET', cache_key, value, 'PX', ttl_ms)
+redis.call('ZADD', index_key, expiry, cache_key)
+local evictions = 0
+while redis.call('ZCARD', index_key) > max_entries do
+	local oldest = redis.call('ZRANGE', index_key, 0, 0)
+	if #oldest > 0 and oldest[1] == cache_key then
+		oldest = redis.call('ZRANGE', index_key, 1, 1)
+	end
+	if #oldest == 0 then
+		break
+	end
+	redis.call('ZREM', index_key, oldest[1])
+	redis.call('DEL', oldest[1])
+	evictions = evictions + 1
+end
+
+local stored = redis.call('EXISTS', cache_key)
+if stored == 1 then
+	redis.call('HINCRBY', metrics_key, 'writes', 1)
+end
+if evictions > 0 then
+	redis.call('HINCRBY', metrics_key, 'evictions', evictions)
+end
+return {stored, evictions}
+`)
+
+var deleteWithGlobalLimitScript = redis.NewScript(`
+redis.call('ZREM', KEYS[1], KEYS[2])
+redis.call('DEL', KEYS[2])
+redis.call('HINCRBY', KEYS[3], 'lookup_errors', 1)
+return 1
+`)
+
+var setModelCacheConfigScript = redis.NewScript(`
+local ttl_key = KEYS[1]
+local max_entries_key = KEYS[2]
+local index_key = KEYS[3]
+local metrics_key = KEYS[4]
+local requested_ttl_ms = tonumber(ARGV[1])
+local requested_max_entries = tonumber(ARGV[2])
+local default_ttl_ms = tonumber(ARGV[3])
+local default_max_entries = tonumber(ARGV[4])
+local redis_time = redis.call('TIME')
+local now = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
+if requested_ttl_ms > 0 then
+	redis.call('SET', ttl_key, requested_ttl_ms)
+end
+if requested_max_entries > 0 then
+	redis.call('SET', max_entries_key, requested_max_entries)
+end
+local ttl_ms = tonumber(redis.call('GET', ttl_key))
+if ttl_ms == nil then
+	ttl_ms = default_ttl_ms
+	redis.call('SET', ttl_key, ttl_ms)
+end
+local max_entries = tonumber(redis.call('GET', max_entries_key))
+if max_entries == nil then
+	max_entries = default_max_entries
+	redis.call('SET', max_entries_key, max_entries)
+end
+local expiry_limit = now + ttl_ms
+
+local entries = redis.call('ZRANGE', index_key, 0, -1, 'WITHSCORES')
+for i = 1, #entries, 2 do
+	local member = entries[i]
+	local expiry = tonumber(entries[i + 1]) or 0
+	if expiry <= now or redis.call('EXISTS', member) == 0 then
+		redis.call('ZREM', index_key, member)
+		redis.call('DEL', member)
+	elseif expiry > expiry_limit then
+		redis.call('ZADD', index_key, expiry_limit, member)
+		redis.call('PEXPIRE', member, ttl_ms)
+	end
+end
+
+local evictions = 0
+while redis.call('ZCARD', index_key) > max_entries do
+	local oldest = redis.call('ZPOPMIN', index_key, 1)
+	if #oldest == 0 then
+		break
+	end
+	redis.call('DEL', oldest[1])
+	evictions = evictions + 1
+end
+if evictions > 0 then
+	redis.call('HINCRBY', metrics_key, 'evictions', evictions)
+end
+return {evictions, redis.call('ZCARD', index_key)}
+`)
+
+var modelCacheMetricsScript = redis.NewScript(`
+local metrics_key = KEYS[1]
+local index_key = KEYS[2]
+local redis_time = redis.call('TIME')
+local now = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
+local entries = redis.call('ZRANGE', index_key, 0, -1, 'WITHSCORES')
+for i = 1, #entries, 2 do
+	local member = entries[i]
+	local expiry = tonumber(entries[i + 1]) or 0
+	if expiry <= now or redis.call('EXISTS', member) == 0 then
+		redis.call('DEL', member)
+		redis.call('ZREM', index_key, member)
+	end
+end
+return {
+	tonumber(redis.call('HGET', metrics_key, 'hits')) or 0,
+	tonumber(redis.call('HGET', metrics_key, 'misses')) or 0,
+	tonumber(redis.call('HGET', metrics_key, 'writes')) or 0,
+	tonumber(redis.call('HGET', metrics_key, 'write_errors')) or 0,
+	tonumber(redis.call('HGET', metrics_key, 'lookup_errors')) or 0,
+	tonumber(redis.call('HGET', metrics_key, 'evictions')) or 0,
+	redis.call('ZCARD', index_key),
+	tonumber(redis.call('GET', KEYS[3])) or 0,
+	tonumber(redis.call('GET', KEYS[4])) or 0,
+}
+`)
+
+func scriptInt(value any) (int64, error) {
+	return strconv.ParseInt(fmt.Sprint(value), 10, 64)
 }
 
-// SetNXErr sets value only if key does not exist and reports whether the
-// Redis/Kvrocks backend could be reached. ok=false with err=nil means the
-// key already existed (lock contested); ok=false with err!=nil means the
-// transport failed (caller should fail fast, not retry on contention).
-func (r *Client) SetNXErr(ctx context.Context, key string, value string, exp time.Duration) (bool, error) {
-	if r.client == nil {
+// ModelCacheMetrics is the globally aggregated cache activity snapshot.
+type ModelCacheMetrics struct {
+	Hits         int64
+	Misses       int64
+	Writes       int64
+	WriteErrors  int64
+	LookupErrors int64
+	Evictions    int64
+	Entries      int64
+	MaxEntries   int64
+	TTLSeconds   int64
+}
+
+func (r *Client) recordModelCacheMetric(name string, count int64) {
+	if r == nil || r.client == nil || count <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = r.client.HIncrBy(ctx, modelCacheMetricsKey, name, count).Err()
+}
+
+// GetModelCache reads one model response and increments the shared hit or miss
+// counter atomically so usage from every model-calling process is observable.
+func (r *Client) GetModelCache(ctx context.Context, key string) (string, bool, error) {
+	if r == nil || r.client == nil {
+		return "", false, errors.New("kvrocks client is not initialized")
+	}
+	result, err := getModelCacheScript.Run(ctx, r.client, []string{key, modelCacheMetricsKey}).Result()
+	if err != nil {
+		r.recordModelCacheMetric("lookup_errors", 1)
+		return "", false, fmt.Errorf("get model cache entry: %w", err)
+	}
+	values, ok := result.([]interface{})
+	if !ok || len(values) != 2 {
+		r.recordModelCacheMetric("lookup_errors", 1)
+		return "", false, fmt.Errorf("unexpected model cache get result %T", result)
+	}
+	found, err := scriptInt(values[0])
+	if err != nil {
+		r.recordModelCacheMetric("lookup_errors", 1)
+		return "", false, fmt.Errorf("parse model cache get result: %w", err)
+	}
+	return fmt.Sprint(values[1]), found == 1, nil
+}
+
+// SetWithGlobalLimit stores a cache value and enforces one global entry limit.
+// Admin-persisted Kvrocks settings override the supplied deployment defaults.
+func (r *Client) SetWithGlobalLimit(ctx context.Context, key, value string, exp time.Duration, maxEntries int64) (bool, int64, error) {
+	if r == nil || r.client == nil {
+		return false, 0, errors.New("kvrocks client is not initialized")
+	}
+	if exp <= 0 || maxEntries <= 0 || maxEntries > maxModelCacheEntries {
+		return false, 0, errors.New("kvrocks model cache requires positive ttl and entry limit")
+	}
+	ttlMillis := exp.Milliseconds()
+	if ttlMillis <= 0 {
+		ttlMillis = 1
+	}
+	result, err := setWithGlobalLimitScript.Run(ctx, r.client, []string{
+		modelCacheIndexKey,
+		key,
+		modelCacheTTLConfigKey,
+		modelCacheLimitConfigKey,
+		modelCacheMetricsKey,
+	}, value, ttlMillis, maxEntries).Result()
+	if err != nil {
+		r.recordModelCacheMetric("write_errors", 1)
+		common.Warn("Redis model cache write error", zap.Error(err))
+		return false, 0, fmt.Errorf("set cache entry within global limit: %w", err)
+	}
+	values, ok := result.([]interface{})
+	if !ok || len(values) != 2 {
+		r.recordModelCacheMetric("write_errors", 1)
+		return false, 0, fmt.Errorf("unexpected global cache script result %T", result)
+	}
+	stored, err := scriptInt(values[0])
+	if err != nil {
+		r.recordModelCacheMetric("write_errors", 1)
+		return false, 0, fmt.Errorf("parse global cache stored result: %w", err)
+	}
+	evictions, err := scriptInt(values[1])
+	if err != nil {
+		r.recordModelCacheMetric("write_errors", 1)
+		return false, 0, fmt.Errorf("parse global cache eviction result: %w", err)
+	}
+	return stored == 1, evictions, nil
+}
+
+// DeleteWithGlobalLimit removes a cache value and its global index entry.
+func (r *Client) DeleteWithGlobalLimit(ctx context.Context, key string) error {
+	if r == nil || r.client == nil {
+		return errors.New("kvrocks client is not initialized")
+	}
+	if _, err := deleteWithGlobalLimitScript.Run(ctx, r.client, []string{modelCacheIndexKey, key, modelCacheMetricsKey}).Result(); err != nil {
+		r.recordModelCacheMetric("lookup_errors", 1)
+		common.Warn("Redis model cache delete error", zap.Error(err))
+		return fmt.Errorf("delete cache entry from global index: %w", err)
+	}
+	return nil
+}
+
+// SetModelCacheConfig updates the shared model-cache limit and TTL immediately.
+// Lowering the TTL shortens existing entries; raising it does not extend them.
+func (r *Client) SetModelCacheConfig(ctx context.Context, maxEntries int64, ttl time.Duration) (int64, int64, error) {
+	if r == nil || r.client == nil {
+		return 0, 0, errors.New("kvrocks client is not initialized")
+	}
+	if maxEntries <= 0 || maxEntries > maxModelCacheEntries || ttl <= 0 {
+		return 0, 0, errors.New("model cache configuration requires positive ttl and entry limit")
+	}
+	ttlMillis := ttl.Milliseconds()
+	if ttlMillis <= 0 {
+		ttlMillis = 1
+	}
+	return r.setModelCacheConfig(ctx, ttlMillis, maxEntries, ttlMillis, maxEntries)
+}
+
+// UpdateModelCacheMaxEntries changes the shared entry limit without racing a
+// concurrent TTL update. Missing settings are initialized from defaults.
+func (r *Client) UpdateModelCacheMaxEntries(ctx context.Context, maxEntries, defaultMaxEntries int64, defaultTTL time.Duration) (int64, int64, error) {
+	if maxEntries <= 0 || maxEntries > maxModelCacheEntries || defaultMaxEntries <= 0 || defaultMaxEntries > maxModelCacheEntries || defaultTTL <= 0 {
+		return 0, 0, errors.New("model cache configuration requires positive ttl and entry limit")
+	}
+	return r.setModelCacheConfig(ctx, 0, maxEntries, defaultTTL.Milliseconds(), defaultMaxEntries)
+}
+
+// UpdateModelCacheTTL changes the shared TTL without racing a concurrent entry
+// limit update. Missing settings are initialized from defaults.
+func (r *Client) UpdateModelCacheTTL(ctx context.Context, ttl time.Duration, defaultMaxEntries int64, defaultTTL time.Duration) (int64, int64, error) {
+	if ttl <= 0 || defaultMaxEntries <= 0 || defaultMaxEntries > maxModelCacheEntries || defaultTTL <= 0 {
+		return 0, 0, errors.New("model cache configuration requires positive ttl and entry limit")
+	}
+	ttlMillis := ttl.Milliseconds()
+	if ttlMillis <= 0 {
+		ttlMillis = 1
+	}
+	return r.setModelCacheConfig(ctx, ttlMillis, 0, defaultTTL.Milliseconds(), defaultMaxEntries)
+}
+
+func (r *Client) setModelCacheConfig(ctx context.Context, ttlMillis, maxEntries, defaultTTLMillis, defaultMaxEntries int64) (int64, int64, error) {
+	if r == nil || r.client == nil {
+		return 0, 0, errors.New("kvrocks client is not initialized")
+	}
+	if defaultTTLMillis <= 0 || defaultMaxEntries <= 0 || defaultMaxEntries > maxModelCacheEntries || maxEntries > maxModelCacheEntries {
+		return 0, 0, errors.New("model cache configuration requires positive ttl and entry limit")
+	}
+	result, err := setModelCacheConfigScript.Run(ctx, r.client, []string{
+		modelCacheTTLConfigKey,
+		modelCacheLimitConfigKey,
+		modelCacheIndexKey,
+		modelCacheMetricsKey,
+	}, ttlMillis, maxEntries, defaultTTLMillis, defaultMaxEntries).Result()
+	if err != nil {
+		return 0, 0, fmt.Errorf("update shared model cache settings: %w", err)
+	}
+	values, ok := result.([]interface{})
+	if !ok || len(values) != 2 {
+		return 0, 0, fmt.Errorf("unexpected model cache config script result %T", result)
+	}
+	evictions, err := scriptInt(values[0])
+	if err != nil {
+		return 0, 0, fmt.Errorf("parse model cache config eviction result: %w", err)
+	}
+	entries, err := scriptInt(values[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("parse model cache config entry count: %w", err)
+	}
+	return evictions, entries, nil
+}
+
+// ModelCacheMetrics returns globally aggregated cache activity and current live
+// entry count from shared Kvrocks state.
+func (r *Client) ReadModelCacheMetrics(ctx context.Context) (ModelCacheMetrics, error) {
+	if r == nil || r.client == nil {
+		return ModelCacheMetrics{}, errors.New("kvrocks client is not initialized")
+	}
+	result, err := modelCacheMetricsScript.Run(ctx, r.client, []string{
+		modelCacheMetricsKey,
+		modelCacheIndexKey,
+		modelCacheLimitConfigKey,
+		modelCacheTTLConfigKey,
+	}).Result()
+	if err != nil {
+		return ModelCacheMetrics{}, fmt.Errorf("read model cache metrics: %w", err)
+	}
+	values, ok := result.([]interface{})
+	if !ok || len(values) != 9 {
+		return ModelCacheMetrics{}, fmt.Errorf("unexpected model cache metrics script result %T", result)
+	}
+	parsed := make([]int64, len(values))
+	for i, value := range values {
+		parsed[i], err = scriptInt(value)
+		if err != nil {
+			return ModelCacheMetrics{}, fmt.Errorf("parse model cache metric %d: %w", i, err)
+		}
+	}
+	return ModelCacheMetrics{
+		Hits:         parsed[0],
+		Misses:       parsed[1],
+		Writes:       parsed[2],
+		WriteErrors:  parsed[3],
+		LookupErrors: parsed[4],
+		Evictions:    parsed[5],
+		Entries:      parsed[6],
+		MaxEntries:   parsed[7],
+		TTLSeconds:   parsed[8] / 1000,
+	}, nil
+}
+
+// MediaPut atomically writes one media payload, records it on the manifest,
+// and charges the run quota. accepted is false when a configured count or byte
+// cap rejects the payload. inserted is false for a digest already charged by
+// this scope; in that case a missing media value is restored without charging
+// the quota again.
+func (r *Client) MediaPut(
+	ctx context.Context,
+	mediaKey, digestKey, stateKey, digest, value string,
+	manifestKey, manifestMember string,
+	maxImages int,
+	maxBytes int64,
+	ttl time.Duration,
+) (accepted, inserted bool, err error) {
+	if r == nil || r.client == nil || r.luaMediaPut == nil {
+		return false, false, fmt.Errorf("redis: media cache is not initialised")
+	}
+	ttlSeconds := int64(math.Ceil(ttl.Seconds()))
+	if ttlSeconds <= 0 {
+		return false, false, fmt.Errorf("redis: media cache ttl must be positive")
+	}
+	result, err := r.luaMediaPut.Run(
+		ctx,
+		r.client,
+		[]string{mediaKey, digestKey, stateKey},
+		digest,
+		value,
+		maxImages,
+		maxBytes,
+		ttlSeconds,
+		manifestKey,
+		manifestMember,
+	).Result()
+	if err != nil {
+		return false, false, fmt.Errorf("media put: %w", err)
+	}
+	values, ok := result.([]interface{})
+	if !ok || len(values) != 2 {
+		return false, false, fmt.Errorf("media put: malformed reply")
+	}
+	status, ok := values[0].(int64)
+	if !ok {
+		return false, false, fmt.Errorf("media put: malformed status")
+	}
+	insertedValue, ok := values[1].(int64)
+	if !ok {
+		return false, false, fmt.Errorf("media put: malformed insert result")
+	}
+	switch status {
+	case 0:
+		return false, false, nil
+	case 1:
+		return true, insertedValue == 1, nil
+	case 2:
+		return true, true, nil
+	default:
+		return false, false, fmt.Errorf("media put: unknown status %d", status)
+	}
+}
+
+// SetNX sets value only if key does not exist.
+// It returns false with a nil error when the key already exists.
+func (r *Client) SetNX(ctx context.Context, key string, value string, exp time.Duration) (bool, error) {
+	if r == nil || r.client == nil {
+		return false, errors.New("kvrocks client is not initialized")
+	}
+	result, err := r.client.SetArgs(ctx, key, value, redis.SetArgs{
+		Mode: "NX",
+		TTL:  exp,
+	}).Result()
+	if errors.Is(err, redis.Nil) {
 		return false, nil
 	}
-	ok, err := r.client.SetNX(ctx, key, value, exp).Result()
 	if err != nil {
 		common.Warn("Redis SetNX error", zap.String("key", key), zap.Error(err))
-		return false, err
+		return false, fmt.Errorf("set key %q if absent: %w", key, err)
 	}
-	return ok, nil
+	return result == "OK", nil
 }
 
-// GetOrCreateKey atomically retrieves an existing key or creates a new one
-// Uses Redis SETNX command to ensure atomicity across multiple goroutines/processes
-func (r *Client) GetOrCreateKey(ctx context.Context, key string, value string) (string, error) {
-	if r.client == nil {
-		return "", nil
-	}
-	// First, try to get the existing key
-	existingKey, err := r.client.Get(ctx, key).Result()
-	if err == nil {
-		common.Warn("Redis Get error", zap.String("key", key), zap.Error(err))
-		// Successfully retrieved existing key
-		return existingKey, nil
-	}
+var renewOwnedKey = redis.NewScript(`
+if redis.call('get',KEYS[1]) ~= ARGV[1] then return 0 end
+return redis.call('pexpire',KEYS[1],ARGV[2])`)
 
-	// Use SETNX to atomically set the key only if it doesn't exist
-	// SETNX returns true if the key was set, false if it already existed
-	success, err := r.client.SetNX(ctx, key, value, 0).Result()
-	if err != nil {
-		return "", fmt.Errorf("failed to set key in Redis: %w", err)
+// UpdateLease changes the TTL only if the entire lease value still matches.
+// A zero TTL releases the lease.
+func (r *Client) UpdateLease(ctx context.Context, key, value string, ttl time.Duration) (bool, error) {
+	if r == nil || r.client == nil {
+		return false, errors.New("kvrocks client is not initialized")
 	}
-
-	if success {
-		// This goroutine successfully set the key
-		return value, nil
+	if ttl == 0 {
+		return r.DeleteIfEqual(ctx, key, value)
 	}
-
-	// SETNX failed, meaning another goroutine set the key concurrently
-	// Retrieve and return that key
-	finalKey, err := r.client.Get(ctx, key).Result()
-	if err != nil {
-		return "", fmt.Errorf("failed to get key set by another process: %w", err)
+	if ttl < time.Millisecond {
+		return false, errors.New("invalid lease duration")
 	}
-
-	return finalKey, nil
+	n, err := renewOwnedKey.Run(ctx, r.client, []string{key}, value, ttl.Milliseconds()).Int()
+	return n == 1, err
 }
 
 // SAdd adds member to set
@@ -835,17 +1292,20 @@ func (r *Client) QueueInfo(ctx context.Context, queue, groupName string) (map[st
 	return nil, nil
 }
 
-// DeleteIfEqual deletes key if its value equals expected value (atomic)
-func (r *Client) DeleteIfEqual(ctx context.Context, key, expectedValue string) bool {
-	if r.client == nil {
-		return false
+// DeleteIfEqual deletes key if its value equals expected value atomically.
+func (r *Client) DeleteIfEqual(ctx context.Context, key, expectedValue string) (bool, error) {
+	if r == nil || r.client == nil {
+		return false, errors.New("kvrocks client is not initialized")
 	}
-	result, err := r.luaDeleteIfEqual.Run(ctx, r.client, []string{key}, expectedValue).Result()
+	if r.luaDeleteIfEqual == nil {
+		return false, errors.New("kvrocks delete-if-equal script is not initialized")
+	}
+	result, err := r.luaDeleteIfEqual.Run(ctx, r.client, []string{key}, expectedValue).Int64()
 	if err != nil {
-		common.Warn("Redis DeleteIfEqual error", zap.Error(err))
-		return false
+		common.Warn("Redis DeleteIfEqual error", zap.String("key", key), zap.Error(err))
+		return false, fmt.Errorf("delete key %q if value matches: %w", key, err)
 	}
-	return result.(int64) == 1
+	return result == 1, nil
 }
 
 // Delete deletes a key
@@ -858,6 +1318,61 @@ func (r *Client) Delete(ctx context.Context, key string) bool {
 		return false
 	}
 	return true
+}
+
+// deleteBatchSize bounds a single DEL command issued by DeleteMany. The previous
+// unbounded DEL scaled its argument list with the task manifest size; splitting
+// keeps each command small (avoids Redis/kvrocks proto-size limits and long
+// single-threaded stalls) at the cost of losing strict atomicity across the whole
+// batch. That loss is acceptable because cache reclaim is best-effort and TTL is
+// the fallback. Declared as a var (not a const) so tests can shrink it to
+// exercise the multi-batch path; production always uses the default.
+var deleteBatchSize = 1024
+
+// splitIntoBatches partitions keys into chunks of at most size, preserving input
+// order within and across chunks. A non-positive size degrades to one key per
+// chunk so the helper never emits an infinite or empty loop. No key is dropped
+// or duplicated; an empty input yields nil.
+func splitIntoBatches(keys []string, size int) [][]string {
+	if size <= 0 {
+		size = 1
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([][]string, 0, (len(keys)+size-1)/size)
+	for start := 0; start < len(keys); start += size {
+		end := start + size
+		if end > len(keys) {
+			end = len(keys)
+		}
+		out = append(out, keys[start:end])
+	}
+	return out
+}
+
+// DeleteMany deletes multiple keys by issuing one DEL per batch of at most
+// deleteBatchSize keys. A key that no longer exists is not an error (DEL reports
+// only the count removed), so a purge that races a TTL expiration still completes
+// instead of failing on a vanished key. An empty key list is a no-op: go-redis
+// rejects a zero-argument DEL, and there is nothing to remove anyway. The overall
+// result is false if any batch fails, but batches already issued are not rolled
+// back — TTL reclaims the rest.
+func (r *Client) DeleteMany(ctx context.Context, keys ...string) bool {
+	if r.client == nil {
+		return false
+	}
+	if len(keys) == 0 {
+		return true
+	}
+	ok := true
+	for _, batch := range splitIntoBatches(keys, deleteBatchSize) {
+		if err := r.client.Del(ctx, batch...).Err(); err != nil {
+			common.Warn("Redis DeleteMany error", zap.Strings("keys", batch), zap.Error(err))
+			ok = false
+		}
+	}
+	return ok
 }
 
 // Expire sets expiration on a key
@@ -911,20 +1426,17 @@ func NewDistributedLock(lockKey string, lockValue string, timeout time.Duration,
 	}
 }
 
-// Acquire attempts to take the lock. Returns (true, nil) on success,
-// (false, nil) when the lock is held by someone else, and (false, err)
-// when the underlying SETNX itself could not be issued (transport / auth).
-// The third case is what used to be collapsed into "lock held" by the
-// bool-only SetNX path, which made every DocumentService.WithDocument-
-// MetadataLock caller spin for its full 15 s budget during a Redis/
-// Kvrocks outage instead of failing immediately.
+// Acquire acquires the lock. It returns false with a nil error when another
+// owner holds the lock.
 func (l *DistributedLock) Acquire(ctx context.Context) (bool, error) {
-	if l.client == nil {
-		return false, nil
+	if l == nil || l.client == nil {
+		return false, errors.New("distributed lock client is not initialized")
 	}
-	// Delete if stale
-	l.client.DeleteIfEqual(ctx, l.lockKey, l.lockValue)
-	return l.client.SetNXErr(ctx, l.lockKey, l.lockValue, l.timeout)
+	// Remove a lock left by this owner before trying to acquire it again.
+	if _, err := l.client.DeleteIfEqual(ctx, l.lockKey, l.lockValue); err != nil {
+		return false, err
+	}
+	return l.client.SetNX(ctx, l.lockKey, l.lockValue, l.timeout)
 }
 
 // SpinAcquire keeps trying to acquire the lock. Returns the underlying
@@ -937,12 +1449,11 @@ func (l *DistributedLock) SpinAcquire(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			l.client.DeleteIfEqual(ctx, l.lockKey, l.lockValue)
-			ok, err := l.client.SetNXErr(ctx, l.lockKey, l.lockValue, l.timeout)
+			acquired, err := l.Acquire(ctx)
 			if err != nil {
 				return err
 			}
-			if ok {
+			if acquired {
 				return nil
 			}
 			time.Sleep(10 * time.Second)
@@ -952,10 +1463,11 @@ func (l *DistributedLock) SpinAcquire(ctx context.Context) error {
 
 // Release releases the lock
 func (l *DistributedLock) Release(ctx context.Context) bool {
-	if l.client == nil {
+	if l == nil || l.client == nil {
 		return false
 	}
-	return l.client.DeleteIfEqual(ctx, l.lockKey, l.lockValue)
+	released, err := l.client.DeleteIfEqual(ctx, l.lockKey, l.lockValue)
+	return err == nil && released
 }
 
 // TokenBucket token bucket rate limiter

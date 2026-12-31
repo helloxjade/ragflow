@@ -1,3 +1,19 @@
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
 package parser
 
 import (
@@ -62,7 +78,7 @@ func htmlEncodedFixture(t *testing.T, src string, enc encoding.Encoding) []byte 
 // itemsText concatenates the text of every item in res, newline separated.
 func itemsText(res ParseResult) string {
 	var sb strings.Builder
-	for _, it := range res.JSON {
+	for _, it := range ItemsToMaps(res.JSON) {
 		sb.WriteString(renderedText(it))
 		sb.WriteString("\n")
 	}
@@ -159,7 +175,7 @@ func TestHTMLParser_DecodeTableSurvivesGBK(t *testing.T) {
 		t.Fatalf("ParseWithResult: %v", res.Err)
 	}
 	var tableText string
-	for _, it := range res.JSON {
+	for _, it := range ItemsToMaps(res.JSON) {
 		if it["doc_type_kwd"] == "table" {
 			tableText = renderedText(it)
 		}
@@ -272,12 +288,12 @@ func TestHTMLParser_EmptyInputNoPanic(t *testing.T) {
 // the ISO-8859-1 terminal) must produce replacement-free output with a
 // non-empty label, and empty input passes through untouched.
 func TestDecodeHTMLToUTF8_NeverWorseThanBefore(t *testing.T) {
-	out, label := decodeHTMLToUTF8(nil)
+	out, label := decodeHTMLToUTF8(nil, "")
 	if len(out) != 0 || label != "utf-8" {
 		t.Errorf("empty input: got (%d bytes, %q), want (0, utf-8)", len(out), label)
 	}
 	raw := []byte{0x81, 0x20, 0xfe, 0x21, 0x8f, 0x39, 0x41, 0x7e}
-	out, label = decodeHTMLToUTF8(raw)
+	out, label = decodeHTMLToUTF8(raw, "")
 	if len(out) == 0 || label == "" {
 		t.Errorf("hostile bytes: got (%d bytes, %q), want non-empty decode and label", len(out), label)
 	}

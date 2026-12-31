@@ -21,39 +21,115 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"ragflow/internal/common"
 	"ragflow/internal/engine/clickhouse"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // APIStatusError is a provider HTTP failure with its status code preserved, so
 // callers can act on the status (failover cooldown, retry) instead of matching
-// the error text. The shared request helpers return it; the message is byte-for-
-// byte what plain fmt.Errorf produced before, so existing assertions still hold.
+// the error text. hideBody prevents untrusted MWS responses from echoing
+// credentials through user-visible error messages.
 type APIStatusError struct {
-	Status int
-	Body   string
+	Status     int
+	Body       string
+	RetryAfter time.Duration
+	hideBody   bool
 }
 
 func (e *APIStatusError) Error() string {
+	if e.hideBody {
+		return fmt.Sprintf("API request failed with status %d", e.Status)
+	}
 	return fmt.Sprintf("API request failed with status %d: %s", e.Status, e.Body)
 }
+
+func (e *APIStatusError) HTTPStatus() int {
+	if e == nil {
+		return 0
+	}
+	return e.Status
+}
+
+func (e *APIStatusError) RetryAfterDuration() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return e.RetryAfter
+}
+
+func retryAfterHeader(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if retryAt, err := http.ParseTime(value); err == nil {
+		if delay := retryAt.Sub(now); delay > 0 {
+			return delay
+		}
+	}
+	return 0
+}
+
+// IsRequestRejected reports whether the failure is a client request
+// rejection. This includes local input errors and HTTP 4xx payload refusals
+// except for transient 408/429 and member-health 401/402/403 responses.
+// Replaying a malformed or oversized payload on another group member
+// would fail again, so it must not deactivate a healthy member.
+// Bad credentials, exhausted quota or forbidden model access can be
+// specific to one member, so 401/402/403 stay eligible for failover.
+// Unclassified errors (drivers with bespoke HTTP handling) report false,
+// keeping the conservative flip behavior.
+func IsRequestRejected(err error) bool {
+	var statusErr *APIStatusError
+	if !errors.As(err, &statusErr) {
+		var inputErr *localInputError
+		return errors.As(err, &inputErr)
+	}
+	s := statusErr.Status
+	switch s {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+		return false
+	}
+	return s >= http.StatusBadRequest && s < http.StatusInternalServerError &&
+		s != http.StatusRequestTimeout && s != http.StatusTooManyRequests
+}
+
+// localInputError marks an input that the driver could not process locally.
+// Keep the underlying error available without inventing an HTTP status.
+type localInputError struct{ error }
+
+func (e *localInputError) Unwrap() error { return e.error }
 
 type BaseModel struct {
 	BaseURL          map[string]string
 	URLSuffix        URLSuffix
 	httpClient       *http.Client
 	AllowEmptyAPIKey bool
+	hideAPIErrorBody bool
 	// authHeader, when non-nil, supplies the (name, value) pair used for
 	// authentication instead of the default "Authorization: Bearer <key>".
 	// Drivers with non-standard auth (e.g. Xiaomi's api-key header, Xunfei's
 	// spark_api_password bundle) set it in their constructor.
 	authHeader func(*APIConfig) (string, string)
+	// requestHeaders, when non-nil, adds driver-specific headers to every
+	// request built by the shared helpers. It runs before authentication is
+	// applied, so authentication headers take precedence over anything it
+	// sets. It receives the request itself, so a driver can decide from the
+	// actual destination (e.g. AI/ML API sends partner attribution only to its
+	// own gateway host).
+	requestHeaders func(*http.Request)
 }
 
 // chatResponseParts is the provider-normalized result of a non-streaming chat
@@ -106,7 +182,10 @@ func recordResponseUsage(modelUsage *common.ModelUsage, requestID string, usage 
 		return
 	}
 	if modelUsage == nil {
-		modelUsage = &common.ModelUsage{}
+		// The synthetic record is built at response time, so StartAt carries
+		// the completion time; callers that know the call start should pass
+		// a usage with StartAt set before the call instead.
+		modelUsage = &common.ModelUsage{StartAt: time.Now()}
 	}
 	if modelUsage.Type == "" {
 		modelUsage.Type = modelType
@@ -129,10 +208,11 @@ func collectModelUsage(modelUsage *common.ModelUsage, usage *TokenUsage) error {
 		modelUsage.OutputTokens = usage.CompletionTokens
 		modelUsage.TotalTokens = usage.TotalTokens
 	}
-	// StartAt may be zero when the synthetic ModelUsage came from
-	// recordResponseUsage's nil-caller path. In that case we cannot
-	// compute a meaningful response time; leave it at zero instead
-	// of reporting a 50-year epoch delta.
+	// StartAt may still be zero when the caller built an explicit ModelUsage
+	// without one in a build without the usage template resolver (which would
+	// have stamped it in usageFor). In that case we cannot compute a
+	// meaningful response time; leave it at zero instead of reporting a huge
+	// epoch delta.
 	if !modelUsage.StartAt.IsZero() {
 		modelUsage.ResponseTimeMS = time.Since(modelUsage.StartAt).Milliseconds()
 	}
@@ -160,7 +240,7 @@ func applyStreamUsage(chatConfig *ChatConfig, modelUsage *common.ModelUsage, usa
 		chatConfig.UsageResult = usage
 	}
 	if modelUsage == nil {
-		modelUsage = &common.ModelUsage{}
+		modelUsage = &common.ModelUsage{StartAt: time.Now()}
 	}
 	if modelUsage.Type == "" {
 		modelUsage.Type = "chat"
@@ -184,8 +264,12 @@ func (b *BaseModel) APIConfigCheck(apiConfig *APIConfig) error {
 
 // applyAuth sets the authentication header on req. Drivers with a custom
 // authHeader hook (e.g. Xiaomi's api-key header, Xunfei's spark_api_password
-// bundle) use it; the default is "Authorization: Bearer <key>".
+// bundle) use it; the default is "Authorization: Bearer <key>". A driver's
+// requestHeaders hook runs first, so the authentication header always wins.
 func (b *BaseModel) applyAuth(req *http.Request, apiConfig *APIConfig) {
+	if b.requestHeaders != nil {
+		b.requestHeaders(req)
+	}
 	if b.authHeader != nil {
 		name, value := b.authHeader(apiConfig)
 		req.Header.Set(name, value)
@@ -235,7 +319,12 @@ func (b *BaseModel) doRequest(ctx context.Context, url string, apiConfig *APICon
 		if err != nil {
 			return nil, fmt.Errorf("API request failed with status %d; failed to read error response: %w", resp.StatusCode, err)
 		}
-		return nil, &APIStatusError{Status: resp.StatusCode, Body: string(body)}
+		return nil, &APIStatusError{
+			Status:     resp.StatusCode,
+			Body:       string(body),
+			RetryAfter: retryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			hideBody:   b.hideAPIErrorBody,
+		}
 	}
 
 	body, err = readModelResponseBody(resp.Body)
@@ -270,7 +359,12 @@ func (b *BaseModel) doGetRequest(ctx context.Context, url string, apiConfig *API
 		if err != nil {
 			return nil, fmt.Errorf("API request failed with status %d; failed to read error response: %w", resp.StatusCode, err)
 		}
-		return nil, &APIStatusError{Status: resp.StatusCode, Body: string(body)}
+		return nil, &APIStatusError{
+			Status:     resp.StatusCode,
+			Body:       string(body),
+			RetryAfter: retryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			hideBody:   b.hideAPIErrorBody,
+		}
 	}
 
 	body, err := readModelResponseBody(resp.Body)
@@ -303,7 +397,12 @@ func (b *BaseModel) doStreamRequest(ctx context.Context, url string, apiConfig *
 		if err != nil {
 			return fmt.Errorf("API request failed with status %d; failed to read error response: %w", resp.StatusCode, err)
 		}
-		return &APIStatusError{Status: resp.StatusCode, Body: string(body)}
+		return &APIStatusError{
+			Status:     resp.StatusCode,
+			Body:       string(body),
+			RetryAfter: retryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			hideBody:   b.hideAPIErrorBody,
+		}
 	}
 
 	return handler(resp.Body)
@@ -467,13 +566,54 @@ func ParseSSEStreamTolerant[T any](r io.Reader, onEvent func(event T) error) (do
 	return false, scanner.Err()
 }
 
+// fetchModelList requests a provider's GET /models with the API key and returns
+// the entries of its "data" array. The provider name goes into the error for a
+// missing URL suffix.
+func fetchModelList[T any](ctx context.Context, base *BaseModel, provider string, apiConfig *APIConfig) ([]T, error) {
+	if err := base.APIConfigCheck(apiConfig); err != nil {
+		return nil, err
+	}
+	suffix := strings.Trim(strings.TrimSpace(base.URLSuffix.Models), "/")
+	if suffix == "" {
+		return nil, fmt.Errorf("%s: models URL suffix is not configured", provider)
+	}
+	return requestModelEntries[T](ctx, base, apiConfig, suffix, requireModelData)
+}
+
+// Some providers accept an absent data field as an empty inventory.
+type modelListPolicy int
+
+const (
+	requireModelData modelListPolicy = iota
+	allowMissingModelData
+)
+
+func requestModelEntries[T any](ctx context.Context, base *BaseModel, apiConfig *APIConfig, suffix string, policy modelListPolicy) ([]T, error) {
+	url, err := base.EndpointURL(apiConfig, suffix)
+	if err != nil {
+		return nil, err
+	}
+	body, err := base.doGetRequest(ctx, url, apiConfig, nonStreamCallTimeout)
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Data []T `json:"data"`
+	}
+	if err = json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+	if policy == requireModelData && list.Data == nil {
+		return nil, fmt.Errorf("invalid models list format")
+	}
+	return list.Data, nil
+}
+
 // ParseListModel Parse model list. Empty/whitespace IDs are skipped so
 // upstream typos do not surface as blank entries in the UI.
 //
 // Entries the catalog cannot type fall back to name-based inference
-// (InferModelTypes), mirroring Python's
-// OpenAIAPICompatible._format_model_list (rag/llm/model_meta.py) so remote
-// entries never surface type-less.
+// (InferModelTypes) so remote entries never surface type-less.
 func ParseListModel(modelList ModelList) []ListModelResponse {
 	var models []ListModelResponse
 	pm := GetProviderManager()
@@ -501,6 +641,11 @@ func ParseListModel(modelList ModelList) []ListModelResponse {
 
 		if model.ContextLength != nil && *model.ContextLength > 0 {
 			modelResponse.ContextLength = model.ContextLength
+		} else if model.ContextWindow != nil && *model.ContextWindow > 0 {
+			modelResponse.ContextLength = model.ContextWindow
+		}
+		if model.MaxTokens != nil && *model.MaxTokens > 0 {
+			modelResponse.MaxOutput = model.MaxTokens
 		}
 
 		// The provider-list merge treats remote entries as authoritative
@@ -517,6 +662,32 @@ func ParseListModel(modelList ModelList) []ListModelResponse {
 		models = append(models, modelResponse)
 	}
 	return FillMissingModelTypes(models)
+}
+
+const (
+	// streamTTSErrorBodyBytes caps the part of a non-200 streaming-TTS response
+	// that is quoted in the error message, so a large error page cannot inflate
+	// the error string.
+	streamTTSErrorBodyBytes = 1024
+	// streamTTSErrorBodyDrainBytes bounds the follow-up read that lets a short
+	// error page release its connection for reuse.
+	streamTTSErrorBodyDrainBytes = 4 << 10
+)
+
+// readStreamTTSErrorBody captures the head of a failed streaming-TTS response
+// for the error message, then drains a bounded remainder so the transport can
+// reuse the connection. A read failure in either phase is returned with what was
+// captured so far: reading only the head can succeed on a body that is later
+// cut short.
+func readStreamTTSErrorBody(body io.Reader) ([]byte, error) {
+	head, err := io.ReadAll(io.LimitReader(body, streamTTSErrorBodyBytes))
+	if err != nil {
+		return head, err
+	}
+	if _, err := io.Copy(io.Discard, io.LimitReader(body, streamTTSErrorBodyDrainBytes)); err != nil {
+		return head, err
+	}
+	return head, nil
 }
 
 // PostJSONRequest marshals body to JSON, creates a POST request to url
@@ -553,8 +724,14 @@ func buildRequestBody(cfg *ChatConfig, modelName string, messages []Message, str
 		setOpt(reqBody, "temperature", cfg.Temperature)
 		setOpt(reqBody, "do_sample", cfg.DoSample)
 		setOpt(reqBody, "top_p", cfg.TopP)
+		setOpt(reqBody, "presence_penalty", cfg.PresencePenalty)
+		setOpt(reqBody, "frequency_penalty", cfg.FrequencyPenalty)
+		setOpt(reqBody, "repetition_penalty", cfg.RepetitionPenalty)
 		setOpt(reqBody, "max_tokens", cfg.MaxTokens)
 		setOpt(reqBody, "stop", cfg.Stop)
+		if cfg.JSONMode != nil && *cfg.JSONMode {
+			reqBody["response_format"] = map[string]any{"type": "json_object"}
+		}
 
 		if cfg.Tools != nil {
 			reqBody["tools"] = cfg.Tools
@@ -610,6 +787,21 @@ func buildChatMessages(messages []Message) []map[string]any {
 		apiMessages[i] = apiMsg
 	}
 	return apiMessages
+}
+
+// attachReasoningContent sends the reasoning of earlier assistant turns back
+// with them. reqBody holds one item for each of messages, as buildRequestBody
+// makes it.
+func attachReasoningContent(reqBody map[string]any, messages []Message) {
+	history, ok := reqBody["messages"].([]map[string]any)
+	if !ok {
+		return
+	}
+	for i, message := range messages {
+		if message.Role == "assistant" && message.ReasoningContent != "" {
+			history[i]["reasoning_content"] = message.ReasoningContent
+		}
+	}
 }
 
 // applyChatToolConfig adds OpenAI-compatible tool configuration to a request.
@@ -704,9 +896,8 @@ func mergeToolCallFunction(existing, delta map[string]interface{}) {
 
 // CloneMap returns a shallow copy of m.
 func cloneMap(m map[string]interface{}) map[string]interface{} {
-	cp := make(map[string]interface{}, len(m))
-	for k, v := range m {
-		cp[k] = v
+	if m == nil {
+		return map[string]interface{}{}
 	}
-	return cp
+	return maps.Clone(m)
 }

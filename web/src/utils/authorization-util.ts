@@ -14,52 +14,74 @@
  *  limitations under the License.
  */
 
+import { IS_DESKTOP_BUILD } from '@/constants/build-target';
+import { isDesktopRuntimeConfirmed } from '@/hooks/use-is-desktop';
 import {
+  AdminAuthorization,
+  AdminToken,
+  AdminUserInfo,
   Authorization,
   ThinkingLevel,
   Token,
   UserInfo,
 } from '@/constants/authorization';
+import { extraThinkingLevels } from '@/ee/hooks/use-thinking-levels';
 import { getSearchValue } from './common-util';
-const KeySet = [Authorization, Token, UserInfo];
 
-const storage = {
-  getAuthorization: () => {
-    return localStorage.getItem(Authorization);
-  },
-  getToken: () => {
-    return localStorage.getItem(Token);
-  },
-  getUserInfo: () => {
-    return localStorage.getItem(UserInfo);
-  },
+type CredentialKeys = {
+  authorization: string;
+  token: string;
+  userInfo: string;
+};
+
+const UserCredentialKeys: CredentialKeys = {
+  authorization: Authorization,
+  token: Token,
+  userInfo: UserInfo,
+};
+
+const AdminCredentialKeys: CredentialKeys = {
+  authorization: AdminAuthorization,
+  token: AdminToken,
+  userInfo: AdminUserInfo,
+};
+
+type LoginCredentials = {
+  authorization: string;
+  token?: string;
+  userInfo: string;
+};
+
+const createCredentialStorage = (keys: CredentialKeys) => ({
+  getAuthorization: (): string =>
+    localStorage.getItem(keys.authorization) ?? '',
   getUserInfoObject: () => {
-    const userInfoStr = localStorage.getItem(UserInfo);
+    const userInfoStr = localStorage.getItem(keys.userInfo);
     return userInfoStr ? JSON.parse(userInfoStr) : null;
   },
   setAuthorization: (value: string) => {
-    localStorage.setItem(Authorization, value);
+    localStorage.setItem(keys.authorization, value);
   },
-  setToken: (value: string) => {
-    localStorage.setItem(Token, value);
-  },
-  setUserInfo: (value: string | Record<string, unknown>) => {
-    const valueStr = typeof value !== 'string' ? JSON.stringify(value) : value;
-    localStorage.setItem(UserInfo, valueStr);
-  },
-  setItems: (pairs: Record<string, string>) => {
-    Object.entries(pairs).forEach(([key, value]) => {
-      localStorage.setItem(key, value);
-    });
-  },
-  removeAuthorization: () => {
-    localStorage.removeItem(Authorization);
+  saveLoginCredentials: (credentials: LoginCredentials) => {
+    localStorage.setItem(keys.authorization, credentials.authorization);
+    if (credentials.token === undefined) {
+      localStorage.removeItem(keys.token);
+    } else {
+      localStorage.setItem(keys.token, credentials.token);
+    }
+    localStorage.setItem(keys.userInfo, credentials.userInfo);
   },
   removeAll: () => {
-    KeySet.forEach((x) => {
-      localStorage.removeItem(x);
+    Object.values(keys).forEach((key) => {
+      localStorage.removeItem(key);
     });
   },
+});
+
+export type CredentialStorage = ReturnType<typeof createCredentialStorage>;
+
+const storage = {
+  ...createCredentialStorage(UserCredentialKeys),
   setLanguage: (lng: string) => {
     localStorage.setItem('lng', lng);
   },
@@ -69,20 +91,28 @@ const storage = {
   setThinkingLevel: (level: string) => {
     localStorage.setItem(ThinkingLevel, level);
   },
-  // Only Naive (0) and Agentic (5) are offered; a level persisted by a
-  // since-removed option falls back to the Naive default rather than reaching
-  // the request as NaN.
+  // The selector offers the naive ('0') and react ('5') levels; the edition
+  // overlay may add more (e.g. mode 8). A level persisted by a since-removed
+  // option falls back to the naive default rather than reaching the request
+  // as NaN.
   getThinkingLevel: (): string => {
     const level = localStorage.getItem(ThinkingLevel);
-    return level === '0' || level === '5' ? level : '0';
+    if (
+      level === '0' ||
+      level === '5' ||
+      extraThinkingLevels.has(level ?? '')
+    ) {
+      return level ?? '0';
+    }
+    return '0';
   },
 };
 
+export const adminStorage = createCredentialStorage(AdminCredentialKeys);
+
 export const getAuthorization = () => {
   const auth = getSearchValue('auth');
-  const authorization = auth
-    ? 'Bearer ' + auth
-    : storage.getAuthorization() || '';
+  const authorization = auth ? 'Bearer ' + auth : storage.getAuthorization();
 
   return authorization;
 };
@@ -91,6 +121,9 @@ export default storage;
 
 // Will not jump to the login page
 export function redirectToLogin() {
-  // const env = import.meta.env;
+  // During `npm run dev` IS_DESKTOP_BUILD can be false even while connected to a
+  // desktop sidecar; never bounce a loopback desktop user to a non-existent
+  // login page.
+  if (IS_DESKTOP_BUILD || isDesktopRuntimeConfirmed()) return;
   window.location.href = location.origin + `/login`;
 }

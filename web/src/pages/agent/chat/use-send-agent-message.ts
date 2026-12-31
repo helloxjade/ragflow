@@ -1,3 +1,19 @@
+/*
+ *  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+
 import sonnerMessage from '@/components/ui/message';
 import { MessageType } from '@/constants/chat';
 import {
@@ -270,6 +286,8 @@ export const useSendAgentMessage = ({
   const { handleInputChange, value, setValue } = useHandleMessageInputChange();
   const inputs = useSelectBeginNodeDataInputs();
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const currentSessionId = useRef(activeSessionId ?? sessionId);
+  currentSessionId.current = activeSessionId ?? sessionId;
   const { send, answerList, done, stopOutputMessage, resetAnswerList } =
     useSendMessageBySSE(url || api.agentChatCompletion);
   const firstAnswer = answerList[0];
@@ -305,7 +323,7 @@ export const useSendAgentMessage = ({
   const prologue = useGetBeginNodePrologue();
   const {
     derivedMessages,
-    scrollRef,
+    virtualizer,
     messageContainerRef,
     removeLatestMessage,
     removeMessageById,
@@ -316,7 +334,7 @@ export const useSendAgentMessage = ({
     scrollToBottom,
     addPrologue,
     setDerivedMessages,
-  } = useSelectDerivedMessages();
+  } = useSelectDerivedMessages(activeSessionId);
   const { addEventList: addEventListFun } = useContext(AgentChatLogContext);
   const {
     appendUploadResponseList,
@@ -382,9 +400,15 @@ export const useSendAgentMessage = ({
         }
       }
 
+      const requestSessionId = activeSessionId ?? exploreSessionId ?? sessionId;
       try {
         memoryErrorShownRef.current = undefined;
         const res = await send(params);
+        if (
+          (res?.response?.status === 403 || res?.data?.code === 403) &&
+          currentSessionId.current !== requestSessionId
+        )
+          return;
 
         clearUploadResponseList();
 
@@ -392,13 +416,21 @@ export const useSendAgentMessage = ({
           // useSendMessageBySSE already reports application errors from
           // streamed code != 0 frames. Only HTTP failures need a second
           // layer's notification because the SSE hook cannot parse them.
-          if (res?.response?.status !== 200) {
-            sonnerMessage.error(res?.data?.message);
+          const msg = res?.data?.message;
+          if (res?.response?.status !== 200 && msg) {
+            sonnerMessage.error(msg);
           }
 
           // cancel loading
           setValue(message.content);
-          removeLatestMessage();
+          if (res?.response.status === 403 || res?.data?.code === 403) {
+            addNewestOneAnswer({
+              id: message.id,
+              answer: `403: ${msg || res.response.statusText}`,
+            });
+          } else {
+            removeLatestMessage();
+          }
         } else {
           refetch?.(); // pull the message list after sending the message successfully
         }
@@ -407,6 +439,7 @@ export const useSendAgentMessage = ({
       }
     },
     [
+      activeSessionId,
       agentId,
       inputs,
       beginParams,
@@ -418,12 +451,14 @@ export const useSendAgentMessage = ({
       clearUploadResponseList,
       setValue,
       removeLatestMessage,
+      addNewestOneAnswer,
       refetch,
     ],
   );
 
   const sendFormMessage = useCallback(
     async (body: { inputs: Record<string, BeginQuery> }) => {
+      const requestSessionId = activeSessionId ?? sessionId;
       addNewestOneQuestion({
         content: Object.entries(body.inputs)
           .map(([, val]) => `${val.name}: ${val.value}`)
@@ -432,17 +467,26 @@ export const useSendAgentMessage = ({
       });
       setRequestedSessionId(sessionId ?? null);
       memoryErrorShownRef.current = undefined;
-      await send({
+      const res = await send({
         ...body,
         ...(isShared ? {} : { agent_id: agentId }),
         stream: true,
         session_id: sessionId,
         ...(releaseMode ? { release: releaseMode } : {}),
       });
+      if (res?.response?.status === 403 || res?.data?.code === 403) {
+        if (currentSessionId.current !== requestSessionId) return;
+        addNewestOneAnswer({
+          answer: `403: ${res.data.message || res.response.statusText}`,
+        });
+        return;
+      }
       refetch?.();
     },
     [
+      activeSessionId,
       addNewestOneQuestion,
+      addNewestOneAnswer,
       agentId,
       isShared,
       refetch,
@@ -470,21 +514,28 @@ export const useSendAgentMessage = ({
     removeAllMessagesExceptFirst,
   ]);
 
+  // Resolves to false when nothing was sent, e.g. while a stream is in
+  // flight, so the caller can tell whether its question reached the list.
   const handlePressEnter = useCallback(
-    ({ exploreSessionId }: { exploreSessionId?: string } = {}) => {
-      if (trim(value) === '' || !done) return;
+    ({
+      exploreSessionId,
+      beginInputs,
+    }: { exploreSessionId?: string; beginInputs?: BeginQuery[] } = {}) => {
+      if (trim(value) === '' || !done) return false;
       const msgBody = buildRequestBody(value);
       if (done) {
         setValue('');
         sendMessage({
           message: msgBody,
           exploreSessionId,
+          beginInputs,
         });
       }
       addNewestOneQuestion({ ...msgBody, files: fileList });
       setTimeout(() => {
         scrollToBottom();
       }, 100);
+      return true;
     },
     [
       value,
@@ -524,6 +575,9 @@ export const useSendAgentMessage = ({
       streamSessionId !== undefined &&
       streamSessionId !== activeSessionId
     ) {
+      return;
+    }
+    if ((answerList.at(-1) as { code?: number } | undefined)?.code === 403) {
       return;
     }
     const { content, id, attachment, audio_binary, memory_error, downloads } =
@@ -610,7 +664,7 @@ export const useSendAgentMessage = ({
     value,
     sendLoading: !done,
     derivedMessages,
-    scrollRef,
+    virtualizer,
     messageContainerRef,
     handlePressEnter,
     handleInputChange,

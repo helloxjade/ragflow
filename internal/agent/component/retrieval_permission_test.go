@@ -1,26 +1,47 @@
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
 package component
 
 import (
 	"errors"
-	"net/url"
 	"testing"
 
 	"ragflow/internal/agent/runtime"
 	"ragflow/internal/entity"
 	"ragflow/internal/permission"
+	"ragflow/internal/permission/testsupport"
+	"ragflow/internal/testutil"
 
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
-func TestCheckCanvasRetrievalDependencies(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:"+url.QueryEscape(t.Name())+"?mode=memory&cache=shared"), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
+// openPermissionDB returns an empty in-memory database with the tables that the
+// permission checks of a Retrieval node read.
+func openPermissionDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := testutil.OpenTestSQLite(t)
 	if err := db.AutoMigrate(&entity.UserCanvas{}, &entity.Knowledgebase{}, &entity.Memory{}, &entity.UserTenant{}); err != nil {
 		t.Fatalf("migrate permission tables: %v", err)
 	}
+	return db
+}
+
+func TestCheckCanvasRetrievalDependencies(t *testing.T) {
+	db := openPermissionDB(t)
 
 	valid := string(entity.StatusValid)
 	canvas := entity.UserCanvas{ID: "canvas-1", UserID: "canvas-owner", Permission: string(entity.TenantPermissionTeam)}
@@ -29,7 +50,7 @@ func TestCheckCanvasRetrievalDependencies(t *testing.T) {
 		Permission: string(entity.TenantPermissionTeam), Status: &valid,
 	}
 	privateDataset := entity.Knowledgebase{
-		ID: "private-dataset", TenantID: "other-owner", CreatedBy: "other-owner",
+		ID: "private-dataset", TenantID: "canvas-owner", CreatedBy: "other-owner",
 		Permission: string(entity.TenantPermissionMe), Status: &valid,
 	}
 	sharedMemory := entity.Memory{
@@ -37,7 +58,7 @@ func TestCheckCanvasRetrievalDependencies(t *testing.T) {
 		Permissions: string(entity.TenantPermissionTeam),
 	}
 	callerOnlyMemory := entity.Memory{
-		ID: "caller-only-memory", Name: "Caller only", TenantID: "caller",
+		ID: "caller-only-memory", Name: "Caller only", TenantID: "canvas-owner",
 		Permissions: string(entity.TenantPermissionMe),
 	}
 	ownerOnlyMemory := entity.Memory{
@@ -59,11 +80,15 @@ func TestCheckCanvasRetrievalDependencies(t *testing.T) {
 			t.Fatalf("create membership: %v", err)
 		}
 	}
+	if err := testsupport.PrepareEnterprisePermissionFixture(db, "canvas-owner", "canvas-owner", "caller", "other-owner"); err != nil {
+		t.Fatalf("prepare permission fixture: %v", err)
+	}
 
 	state := runtime.NewCanvasState("run-1", "session-1")
 	state.Sys["canvas_id"] = canvas.ID
 	state.Sys["user_id"] = "caller"
-	ctx := runtime.WithState(t.Context(), state)
+	state.Sys["tenant_id"] = "canvas-owner"
+	ctx := permission.WithIdentity(runtime.WithState(t.Context(), state), "caller", "canvas-owner")
 
 	if err := checkCanvasRetrievalDependencies(ctx, db, map[string]any{"dataset_ids": []string{dataset.ID}}); err != nil {
 		t.Fatalf("check accessible dataset dependency: %v", err)

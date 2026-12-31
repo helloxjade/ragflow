@@ -16,8 +16,6 @@
 
 package entity
 
-import "time"
-
 // Space status constants
 const (
 	SpaceStatusActive   = "1" // Normal active space
@@ -28,6 +26,7 @@ const (
 // SkillSpace represents a skills space (library) that contains skills
 type SkillSpace struct {
 	ID          string `gorm:"column:id;primaryKey;size:32" json:"id"`
+	UserID      string `gorm:"column:user_id;size:32;not null;default:'';index" json:"user_id"`
 	TenantID    string `gorm:"column:tenant_id;size:32;not null;index" json:"tenant_id"`
 	Name        string `gorm:"column:name;size:128;not null" json:"name"`
 	FolderID    string `gorm:"column:folder_id;size:32;not null" json:"folder_id"`
@@ -82,7 +81,7 @@ func (s *SkillSpace) ToMap() map[string]interface{} {
 		result["create_time"] = s.CreateTime
 	}
 	if s.UpdateTime != nil {
-		result["update_time"] = time.UnixMilli(*s.UpdateTime).Format("2006-01-02 15:04:05")
+		result["update_time"] = *s.UpdateTime
 	}
 
 	return result

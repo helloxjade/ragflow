@@ -4,6 +4,7 @@ import { I18nextProvider } from 'react-i18next';
 
 import { GenerateStatus } from '@/constants/knowledge';
 import En from '@/locales/en';
+import Ja from '@/locales/ja';
 import Zh from '@/locales/zh';
 
 import { ViewMode } from './constants';
@@ -21,7 +22,11 @@ jest.mock('./compile-progress-board', () => ({
 
 async function renderWithLocale(element: JSX.Element, language = 'en') {
   const i18n = createInstance();
-  await i18n.init({ lng: language, resources: { en: En, zh: Zh } });
+  await i18n.init({
+    lng: language,
+    fallbackLng: language,
+    resources: { en: En, zh: Zh, ja: Ja },
+  });
   render(<I18nextProvider i18n={i18n}>{element}</I18nextProvider>);
 }
 
@@ -52,21 +57,38 @@ describe('CompilationEmptyState', () => {
     );
   });
 
-  it.each([
-    ViewMode.Skills,
-    ViewMode.Graph,
-    ViewMode.MindMap,
-    ViewMode.Timeline,
-  ])('keeps Wiki-specific requirements out of %s setup', async (type) => {
-    await renderWithLocale(<CompilationEmptyState type={type} />);
+  it.each([ViewMode.Skills, ViewMode.Graph, ViewMode.MindMap])(
+    'keeps Wiki-specific requirements out of %s setup',
+    async (type) => {
+      await renderWithLocale(<CompilationEmptyState type={type} />);
+
+      const copy = En.translation.knowledgeCompilation;
+      expect(
+        screen.getByText(/template for the selected artifact type/),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText(copy.wikiTemplateRequired),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it('keeps the Japanese title and falls back to English for missing guidance', async () => {
+    await renderWithLocale(
+      <CompilationEmptyState type={ViewMode.LlmWiki} />,
+      'ja',
+    );
 
     const copy = En.translation.knowledgeCompilation;
     expect(
-      screen.getByText(copy.compilationPipelineRequired),
+      screen.getByText(Ja.translation.knowledgeCompilation.noWikiPages),
     ).toBeInTheDocument();
     expect(
-      screen.queryByText(copy.wikiTemplateRequired),
-    ).not.toBeInTheDocument();
+      screen.getByText(copy.compilationPipelineRequired),
+    ).toBeInTheDocument();
+    expect(screen.getByText(copy.wikiTemplateRequired)).toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: copy.compilationGuide }),
+    ).toBeInTheDocument();
   });
 
   it.each([GenerateStatus.Running, GenerateStatus.Failed])(

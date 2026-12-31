@@ -37,11 +37,15 @@ export function CompilationEmptyState({
         <div className="flex w-full max-w-xl flex-col items-center gap-4 p-6 text-center break-words">
           <p className="text-text-secondary text-lg">{t(TitleKeyMap[type])}</p>
           <p className="text-sm text-text-secondary">
-            {t('knowledgeCompilation.compilationPipelineRequired')}
+            {t('knowledgeCompilation.compilationPipelineRequired', {
+              fallbackLng: 'en',
+            })}
           </p>
           {type === ViewMode.LlmWiki && (
             <p className="text-sm text-text-secondary">
-              {t('knowledgeCompilation.wikiTemplateRequired')}
+              {t('knowledgeCompilation.wikiTemplateRequired', {
+                fallbackLng: 'en',
+              })}
             </p>
           )}
           <a
@@ -50,7 +54,7 @@ export function CompilationEmptyState({
             target="_blank"
             rel="noopener noreferrer"
           >
-            {t('knowledgeCompilation.compilationGuide')}
+            {t('knowledgeCompilation.compilationGuide', { fallbackLng: 'en' })}
           </a>
         </div>
       ) : (

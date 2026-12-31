@@ -2834,7 +2834,7 @@ Example: Virtual Hosted Style`,
       compiling: 'Compiling…',
       compilingCounts: '{{inflight}} processing / {{backlog}} queued',
       compilationPipelineRequired:
-        'Artifacts are generated automatically after documents run through a custom ingestion pipeline with Compiler and a template group. Parse or reparse your documents with that pipeline.',
+        'Artifacts are generated automatically after documents run through a custom ingestion pipeline with Compiler and a template group containing a template for the selected artifact type. Parse or reparse your documents with that pipeline.',
       wikiTemplateRequired:
         'For Wiki, select a template group containing a Wiki template.',
       compilationGuide: 'View compilation setup guide',
